@@ -935,6 +935,11 @@ impl ChimSimApp {
                             .clicked()
                         {
                             self.lang = self.lang.toggle();
+                            if self.lang == Lang::Ro {
+                                self.llm.cancel();
+                                self.llm.clear_output();
+                                self.show_ai_panel = false;
+                            }
                             ctx.send_viewport_cmd(egui::ViewportCommand::Title(
                                 self.lang
                                     .pick(
@@ -1144,9 +1149,11 @@ impl ChimSimApp {
                     CalcMode::CustomEquation => self.draw_custom_equation_editor(ui, pal),
                 }
 
-                // 3. Balanced Equation Card (or error banner) + optional local 0.5B AI explanation
+                // 3. Balanced Equation Card (or error banner) + optional local 0.5B AI explanation (EN only)
                 self.draw_equation_card(ui, ctx, pal);
-                if self.show_ai_panel || self.llm.is_busy() || !self.llm.output().is_empty() {
+                if self.lang == Lang::En
+                    && (self.show_ai_panel || self.llm.is_busy() || !self.llm.output().is_empty())
+                {
                     self.draw_ai_card(ui, ctx, pal);
                 }
 
@@ -1545,20 +1552,24 @@ impl ChimSimApp {
                         self.set_toast(lang.pick("Copied balanced equation", "Ecuație copiată"));
                     }
 
+                    let ai_enabled = lang == Lang::En;
                     let ai_label = if self.show_ai_panel {
-                        lang.pick("AI 0.5B", "AI 0.5B")
+                        "AI 0.5B"
                     } else {
                         lang.pick("AI Explain", "Explică AI")
                     };
-                    let ai_btn = flat_button(ai_label, pal.accent, pal.accent_soft, pal.accent);
-                    if ui
-                        .add(ai_btn)
-                        .on_hover_text(lang.pick(
-                            "Generate a reaction description with local Qwen2.5-0.5B model",
-                            "Generează o descriere a reacției cu modelul local Qwen2.5-0.5B",
-                        ))
-                        .clicked()
-                    {
+                    let ai_btn = if ai_enabled {
+                        flat_button(ai_label, pal.accent, pal.accent_soft, pal.accent)
+                    } else {
+                        flat_button(ai_label, pal.muted, pal.panel_alt, pal.border)
+                    };
+                    let ai_resp = ui
+                        .add_enabled(ai_enabled, ai_btn)
+                        .on_hover_text("Generate a reaction description with local Qwen2.5-0.5B model")
+                        .on_disabled_hover_text(
+                            "Descrierea AI (0.5B) este dezactivată în română — comută la EN.",
+                        );
+                    if ai_resp.clicked() {
                         if self.show_ai_panel && !self.llm.is_busy() && self.llm.output().is_empty() {
                             self.show_ai_panel = false;
                         } else {
@@ -1630,6 +1641,9 @@ impl ChimSimApp {
     }
 
     fn trigger_ai_explain(&mut self, ctx: &egui::Context) {
+        if self.lang != Lang::En {
+            return;
+        }
         let Some(eq) = &self.balanced else {
             return;
         };
