@@ -385,6 +385,25 @@ jobs:
           path: release-out/*
           if-no-files-found: error
 
+      - name: Publish assets to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              if gh release upload "${TAG}" release-out/* --clobber; then exit 0; fi
+            elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+              if gh release create "${TAG}" --target "${GITHUB_SHA}" --title "ChimSim ${TAG}" --notes "Publishing build artifacts for ${TAG}..." release-out/*; then exit 0; fi
+            else
+              if gh release create "${TAG}" --title "ChimSim ${TAG}" --notes "Publishing build artifacts for ${TAG}..." release-out/*; then exit 0; fi
+            fi
+            sleep $((attempt * 2))
+          done
+          exit 1
+
   windows:
     name: Windows (x86_64, ${{ matrix.variant }})
     runs-on: windows-latest
@@ -644,6 +663,25 @@ jobs:
           path: release-out/*
           if-no-files-found: error
 
+      - name: Publish assets to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              if gh release upload "${TAG}" release-out/* --clobber; then exit 0; fi
+            elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+              if gh release create "${TAG}" --target "${GITHUB_SHA}" --title "ChimSim ${TAG}" --notes "Publishing build artifacts for ${TAG}..." release-out/*; then exit 0; fi
+            else
+              if gh release create "${TAG}" --title "ChimSim ${TAG}" --notes "Publishing build artifacts for ${TAG}..." release-out/*; then exit 0; fi
+            fi
+            sleep $((attempt * 2))
+          done
+          exit 1
+
   macos:
     name: macOS (${{ matrix.arch }}, ${{ matrix.variant }})
     runs-on: macos-15
@@ -792,9 +830,29 @@ jobs:
           path: release-out/*
           if-no-files-found: error
 
+      - name: Publish assets to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              if gh release upload "${TAG}" release-out/* --clobber; then exit 0; fi
+            elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+              if gh release create "${TAG}" --target "${GITHUB_SHA}" --title "ChimSim ${TAG}" --notes "Publishing build artifacts for ${TAG}..." release-out/*; then exit 0; fi
+            else
+              if gh release create "${TAG}" --title "ChimSim ${TAG}" --notes "Publishing build artifacts for ${TAG}..." release-out/*; then exit 0; fi
+            fi
+            sleep $((attempt * 2))
+          done
+          exit 1
+
   publish:
     name: Publish GitHub Release
     needs: [linux, windows, macos]
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
       - name: Resolve version metadata
@@ -825,6 +883,7 @@ jobs:
       - name: Generate SHA256 checksums
         run: |
           set -euo pipefail
+          compgen -G "all-assets/*" >/dev/null || { echo "No release artifacts downloaded." >&2; exit 1; }
           (
             cd all-assets
             rm -f SHA256SUMS.txt
