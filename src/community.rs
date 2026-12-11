@@ -12,7 +12,7 @@ use crate::types::{AcidBase, Phase, Solubility, Substance, SubstanceCategory};
 
 pub const DEFAULT_NATIVE_SERVER_URL: &str = match option_env!("CHIMSIM_SERVER_URL") {
     Some(v) => v,
-    None => "http://nasulica.cockatoo-cat.ts.net:8091",
+    None => "https://chimsim.polychroms.dev",
 };
 
 pub const DEFAULT_DAILY_LIMIT: usize = 50;
@@ -1334,9 +1334,9 @@ mod tests {
 
     #[test]
     fn endpoint_url_and_error_extraction() {
-        let u = endpoint_url("http://nasulica.cockatoo-cat.ts.net:8091/", "/api/auth/login")
+        let u = endpoint_url("https://chimsim.polychroms.dev/", "/api/auth/login")
             .expect("valid url");
-        assert_eq!(u, "http://nasulica.cockatoo-cat.ts.net:8091/api/auth/login");
+        assert_eq!(u, "https://chimsim.polychroms.dev/api/auth/login");
         assert!(endpoint_url("ftp://bad.host", "/api/substances").is_err());
 
         assert_eq!(
