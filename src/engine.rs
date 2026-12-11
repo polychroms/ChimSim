@@ -2823,8 +2823,8 @@ mod tests {
     fn all_reactions_uniquely_balance() {
         let rxns = reactions::all();
         assert!(
-            rxns.len() >= 200,
-            "Expected at least 200 reactions, found {}",
+            rxns.len() >= 5000,
+            "Expected at least 5000 reactions, found {}",
             rxns.len()
         );
         let mut ids = BTreeSet::new();

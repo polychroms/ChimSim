@@ -254,3 +254,27 @@ pub fn assert_valid_batch(label: &str, items: &[GenReaction], min_unique: usize)
         sigs.len()
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::{engine, reactions};
+
+    #[test]
+    fn full_deduplicated_catalog_exceeds_5000_and_matches_fast() {
+        let all = reactions::all();
+        assert!(
+            all.len() >= 5000,
+            "Expected >= 5000 total reactions, got {}",
+            all.len()
+        );
+        let mut by_cat: BTreeMap<&'static str, usize> = BTreeMap::new();
+        for r in all {
+            *by_cat.entry(r.category.label()).or_default() += 1;
+        }
+        println!("FULL DEDUPLICATED REACTION CATALOG: {} | {:?}", all.len(), by_cat);
+        let m = engine::match_reactions(&["HCl".to_owned(), "CaCO3".to_owned()]);
+        assert!(!m.exact.is_empty(), "HCl + CaCO3 must match");
+    }
+}
