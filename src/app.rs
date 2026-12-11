@@ -20,7 +20,9 @@ use crate::substances;
 use crate::types::{Phase, ReactionCategory, ReactionDef};
 use crate::ui_library::LibraryState;
 use crate::ui_ptable::PTableState;
-use crate::ui_style::{badge, draw_mass_bar, formula_job, install_fonts, Palette, PickerAction};
+use crate::ui_style::{
+    badge, draw_logo_mark, draw_mass_bar, formula_job, install_fonts, Palette, PickerAction,
+};
 
 const R_ATM: f64 = 0.082_057_366;
 const TOAST_TTL_SECS: f64 = 3.5;
@@ -838,18 +840,9 @@ impl ChimSimApp {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 ui.horizontal_centered(|ui| {
-                    // Compact flat emblem
                     let (emblem_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(emblem_rect, CornerRadius::same(3), pal.accent);
-                    ui.painter().text(
-                        emblem_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "Cs",
-                        FontId::new(11.5, FontFamily::Proportional),
-                        Color32::WHITE,
-                    );
+                        ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                    draw_logo_mark(ui.painter(), emblem_rect);
 
                     ui.label(
                         RichText::new("ChimSim")

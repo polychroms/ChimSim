@@ -1,4 +1,4 @@
-# ChimSim
+# <img src="logo.svg" width="40" align="absmiddle" alt="ChimSim logo" /> ChimSim
 
 A pure-Rust 2D flat scientific chemistry equation and experiment calculator powered by `eframe`/`egui` (`v0.3.0`).
 

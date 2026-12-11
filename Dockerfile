@@ -15,12 +15,14 @@ RUN WB_VER="$(awk '/^name = "wasm-bindgen"$/{f=1;next} f && /^version = /{gsub(/
 COPY src ./src
 COPY assets ./assets
 COPY web ./web
+COPY logo.svg ./logo.svg
 
 RUN cargo build --release --locked --target wasm32-unknown-unknown \
     && mkdir -p /out/pkg \
     && wasm-bindgen --target web --no-typescript --out-dir /out/pkg \
          target/wasm32-unknown-unknown/release/chimsim.wasm \
     && cp web/index.html /out/index.html \
+    && cp logo.svg /out/logo.svg \
     && cp assets/icon.png /out/icon.png
 
 FROM nginx:1.27-alpine

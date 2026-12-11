@@ -835,3 +835,76 @@ pub(crate) fn mini_action_button(
     painter.text(rect.center(), Align2::CENTER_CENTER, text, FontId::monospace(10.0), fg);
     resp
 }
+
+/// Vector top-bar mark mirroring `logo.svg` in normalized 256x256 space.
+pub fn draw_logo_mark(painter: &egui::Painter, rect: Rect) {
+    let s = rect.width().min(rect.height()) / 256.0;
+    let origin = rect.center() - Vec2::splat(128.0 * s);
+    let p = |x: f32, y: f32| Pos2::new(origin.x + x * s, origin.y + y * s);
+    let r = CornerRadius::same((52.0 * s).round().max(3.0) as u8);
+
+    painter.rect_filled(rect, r, Color32::from_rgb(0x13, 0x1b, 0x25));
+    painter.rect_stroke(
+        rect,
+        r,
+        Stroke::new((3.0 * s).max(1.0), Color32::from_rgb(0x32, 0x45, 0x5c)),
+        StrokeKind::Inside,
+    );
+
+    let hex_pts = [
+        p(88.0, 51.0),
+        p(81.0, 51.0),
+        p(34.0, 132.4),
+        p(81.0, 213.8),
+        p(175.0, 213.8),
+        p(222.0, 132.4),
+        p(175.0, 51.0),
+        p(168.0, 51.0),
+    ];
+    let blue = Color32::from_rgb(0x3b, 0x9e, 0xff);
+    let cyan = Color32::from_rgb(0x36, 0xb2, 0xc9);
+    let green = Color32::from_rgb(0x3f, 0xb9, 0x6b);
+    let hex_w = (12.0 * s).max(1.2);
+    for (i, seg) in hex_pts.windows(2).enumerate() {
+        let t = i as f32 / (hex_pts.len() - 2) as f32;
+        let col = if t < 0.5 {
+            blend(blue, cyan, t * 2.0)
+        } else {
+            blend(cyan, green, (t - 0.5) * 2.0)
+        };
+        painter.line_segment([seg[0], seg[1]], Stroke::new(hex_w, col));
+    }
+
+    let liquid = vec![
+        p(98.0, 133.0),
+        p(158.0, 133.0),
+        p(175.0, 168.0),
+        p(81.0, 168.0),
+    ];
+    painter.add(egui::Shape::convex_polygon(liquid, cyan, Stroke::NONE));
+
+    let flask = vec![
+        p(114.5, 45.0),
+        p(114.5, 102.0),
+        p(80.0, 162.0),
+        p(88.0, 172.0),
+        p(168.0, 172.0),
+        p(176.0, 162.0),
+        p(141.5, 102.0),
+        p(141.5, 45.0),
+    ];
+    let white = Color32::from_rgb(0xed, 0xf4, 0xfc);
+    painter.add(egui::Shape::line(flask, Stroke::new((10.0 * s).max(1.1), white)));
+    painter.line_segment(
+        [p(105.0, 44.0), p(151.0, 44.0)],
+        Stroke::new((10.0 * s).max(1.1), white),
+    );
+    painter.line_segment(
+        [p(104.0, 190.0), p(152.0, 190.0)],
+        Stroke::new((5.5 * s).max(0.8), blue),
+    );
+    painter.line_segment(
+        [p(104.0, 197.0), p(152.0, 197.0)],
+        Stroke::new((5.5 * s).max(0.8), green),
+    );
+}

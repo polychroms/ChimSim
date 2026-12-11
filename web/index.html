@@ -4,7 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
   <title>ChimSim - 2D Chemistry Equation Calculator</title>
-  <link rel="icon" type="image/png" href="./icon.png" />
+  <link rel="icon" type="image/svg+xml" href="./logo.svg" />
+  <link rel="alternate icon" type="image/png" href="./icon.png" />
   <style>
     html, body {
       margin: 0;
@@ -36,16 +37,10 @@
       font-size: 14px;
       color: #8b98a8;
     }
-    .badge {
-      width: 44px;
-      height: 44px;
-      border-radius: 6px;
-      background: #3b9eff;
-      color: #ffffff;
-      font-weight: 700;
-      font-size: 20px;
-      display: grid;
-      place-items: center;
+    .logo {
+      width: 56px;
+      height: 56px;
+      display: block;
     }
     .spinner {
       width: 20px;
@@ -62,7 +57,7 @@
 </head>
 <body>
   <div id="loading">
-    <div class="badge">Cs</div>
+    <img class="logo" src="./logo.svg" alt="ChimSim" width="56" height="56" />
     <div class="spinner"></div>
     <span>Loading ChimSim…</span>
   </div>

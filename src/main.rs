@@ -4,11 +4,15 @@ use chimsim::app::ChimSimApp;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([1360.0, 860.0])
+        .with_min_inner_size([980.0, 640.0])
+        .with_title("ChimSim - 2D Chemistry Equation Calculator");
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([980.0, 640.0])
-            .with_title("ChimSim - 2D Chemistry Equation Calculator"),
+        viewport,
         ..Default::default()
     };
 
