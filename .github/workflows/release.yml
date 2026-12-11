@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.3.1)'
+        description: 'Release tag (e.g. v0.3.2)'
         required: true
-        default: 'v0.3.1'
+        default: 'v0.3.2'
         type: string
 
 permissions:
@@ -78,7 +78,7 @@ jobs:
           set -euo pipefail
           EXTRA_PKGS=()
           if [ "${VARIANT}" = "ai" ]; then
-            EXTRA_PKGS=(cmake g++ libclang-dev libvulkan-dev glslc)
+            EXTRA_PKGS=(cmake g++ libclang-dev libvulkan-dev glslc spirv-headers)
           fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -116,11 +116,11 @@ jobs:
           VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
-          FEAT_ARGS=()
           if [ "${VARIANT}" = "no-ai" ]; then
-            FEAT_ARGS=(--no-default-features)
+            cargo build --release --locked --target "${TARGET}" --no-default-features
+          else
+            cargo build --release --locked --target "${TARGET}"
           fi
-          cargo build --release --locked --target "${TARGET}" "${FEAT_ARGS[@]}"
           strip "target/${TARGET}/release/chimsim"
           file "target/${TARGET}/release/chimsim"
 
@@ -147,7 +147,7 @@ jobs:
           Terminal=false
           Categories=Education;Science;
           Keywords=chemistry;stoichiometry;periodic-table;equations;redox;
-          StartupWMClass=ChimSim
+          StartupWMClass=chimsim
           EOF
           desktop-file-validate stage/chimsim.desktop
 
@@ -435,10 +435,28 @@ jobs:
 
       - name: Install Vulkan SDK
         if: matrix.variant == 'ai'
-        uses: humbletim/install-vulkan-sdk@v1.2
-        with:
-          version: latest
-          cache: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkDir = 'C:\VulkanSDK'
+          curl.exe -fSL "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan_sdk.exe?Human=true" -o vulkan_sdk.exe
+          Start-Process -FilePath .\vulkan_sdk.exe -Wait -NoNewWindow -ArgumentList `
+            "--root `"$sdkDir`" --accept-licenses --default-answer --confirm-command install com.lunarg.vulkan.core"
+          Remove-Item -Force vulkan_sdk.exe
+          foreach ($req in @("$sdkDir\Include\vulkan\vulkan.h", "$sdkDir\Lib\vulkan-1.lib", "$sdkDir\Bin\glslc.exe")) {
+            if (-not (Test-Path $req)) { throw "Missing Vulkan SDK file: $req" }
+          }
+          "VULKAN_SDK=$sdkDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$sdkDir\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $prefix = $sdkDir
+          $spirv = Get-ChildItem -Path $sdkDir -Recurse -Filter 'SPIRV-HeadersConfig.cmake' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($spirv) {
+            Write-Host "Found SPIRV-Headers at $($spirv.DirectoryName)"
+            $prefix = "$sdkDir;$($spirv.DirectoryName)"
+          } else {
+            Write-Host "Note: SPIRV-HeadersConfig.cmake not found directly under $sdkDir"
+          }
+          "CMAKE_PREFIX_PATH=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build release binary
         shell: pwsh
@@ -674,11 +692,11 @@ jobs:
           CMAKE_OSX_ARCHITECTURES: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          FEAT_ARGS=()
           if [ "${VARIANT}" = "no-ai" ]; then
-            FEAT_ARGS=(--no-default-features)
+            cargo build --release --locked --target "${TARGET}" --no-default-features
+          else
+            cargo build --release --locked --target "${TARGET}"
           fi
-          cargo build --release --locked --target "${TARGET}" "${FEAT_ARGS[@]}"
 
       - name: Package app bundle and DMG
         env:

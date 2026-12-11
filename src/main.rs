@@ -2,9 +2,51 @@
 
 use chimsim::app::ChimSimApp;
 
+#[cfg(target_os = "linux")]
+fn ensure_linux_desktop_icon() {
+    let Some(data_dir) = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".local/share"))
+        })
+    else {
+        return;
+    };
+    let write_if_changed = |path: std::path::PathBuf, bytes: &[u8]| {
+        if std::fs::read(&path).ok().as_deref() == Some(bytes) {
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, bytes);
+    };
+    write_if_changed(
+        data_dir.join("icons/hicolor/scalable/apps/chimsim.svg"),
+        include_bytes!("../logo.svg"),
+    );
+    write_if_changed(
+        data_dir.join("icons/hicolor/256x256/apps/chimsim.png"),
+        include_bytes!("../assets/icon.png"),
+    );
+    let user_desktop = data_dir.join("applications/chimsim.desktop");
+    let sys_desktop = std::path::Path::new("/usr/share/applications/chimsim.desktop");
+    if !user_desktop.exists() && !sys_desktop.exists() {
+        let entry = "[Desktop Entry]\nType=Application\nName=ChimSim\nIcon=chimsim\nNoDisplay=true\nStartupWMClass=chimsim\n";
+        write_if_changed(user_desktop, entry.as_bytes());
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
+    #[cfg(target_os = "linux")]
+    ensure_linux_desktop_icon();
+
     let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_app_id("chimsim")
         .with_inner_size([1360.0, 860.0])
         .with_min_inner_size([980.0, 640.0])
         .with_title("ChimSim - 2D Chemistry Equation Calculator");

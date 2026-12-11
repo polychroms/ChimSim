@@ -1,6 +1,6 @@
 # <img src="logo.svg" width="40" align="absmiddle" alt="ChimSim logo" /> ChimSim
 
-A pure-Rust 2D flat scientific chemistry equation and experiment calculator powered by `eframe`/`egui` (`v0.3.1`).
+A pure-Rust 2D flat scientific chemistry equation and experiment calculator powered by `eframe`/`egui` (`v0.3.2`).
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -22,42 +22,42 @@ A pure-Rust 2D flat scientific chemistry equation and experiment calculator powe
 
 ## Download & Install
 
-Prebuilt packages for **`v0.3.1`** (and checksums) are available on the [GitHub Releases](https://github.com/polychroms/ChimSim/releases/latest) page. Every package ships in two variants: `-ai` (includes GPU-accelerated `llama.cpp`) and `-no-ai` (lightweight pure-Rust calculator without AI tools or Vulkan/C++ runtime dependencies).
+Prebuilt packages for **`v0.3.2`** (and checksums) are available on the [GitHub Releases](https://github.com/polychroms/ChimSim/releases/latest) page. Every package ships in two variants: `-ai` (includes GPU-accelerated `llama.cpp`) and `-no-ai` (lightweight pure-Rust calculator without AI tools or Vulkan/C++ runtime dependencies).
 
-| Platform | Architecture | Format | Artifacts (`v0.3.1`) |
+| Platform | Architecture | Format | Artifacts (`v0.3.2`) |
 | --- | --- | --- | --- |
-| Linux (universal) | `x86_64` | AppImage | `ChimSim-v0.3.1-linux-x86_64-{ai,no-ai}.AppImage` |
-| Linux (universal) | `aarch64` | AppImage | `ChimSim-v0.3.1-linux-aarch64-{ai,no-ai}.AppImage` |
-| Debian / Ubuntu / Mint / Pop!_OS | `x86_64` (`amd64`) | `.deb` | `chimsim_0.3.1_amd64-{ai,no-ai}.deb` |
-| Debian / Ubuntu / Mint / Pop!_OS | `aarch64` (`arm64`) | `.deb` | `chimsim_0.3.1_arm64-{ai,no-ai}.deb` |
-| Fedora / RHEL / openSUSE | `x86_64` | `.rpm` | `chimsim-0.3.1-1.x86_64-{ai,no-ai}.rpm` |
-| Fedora / RHEL / openSUSE | `aarch64` | `.rpm` | `chimsim-0.3.1-1.aarch64-{ai,no-ai}.rpm` |
-| Arch / CachyOS / Manjaro / EndeavourOS | `x86_64` | `.pkg.tar.zst` | `chimsim-0.3.1-1-x86_64-{ai,no-ai}.pkg.tar.zst` |
-| Arch / CachyOS / Manjaro / EndeavourOS | `aarch64` | `.pkg.tar.zst` | `chimsim-0.3.1-1-aarch64-{ai,no-ai}.pkg.tar.zst` |
-| Linux (generic archive) | `x86_64` | `.tar.gz` | `ChimSim-v0.3.1-linux-x86_64-{ai,no-ai}.tar.gz` |
-| Linux (generic archive) | `aarch64` | `.tar.gz` | `ChimSim-v0.3.1-linux-aarch64-{ai,no-ai}.tar.gz` |
-| Windows | `x86_64` | Installer (`.exe`) | `ChimSim-v0.3.1-windows-x86_64-{ai,no-ai}-setup.exe` |
-| Windows | `x86_64` | Portable (`.zip`) | `ChimSim-v0.3.1-windows-x86_64-{ai,no-ai}.zip` |
-| macOS (Apple Silicon) | `arm64` | `.dmg` | `ChimSim-v0.3.1-macos-arm64-{ai,no-ai}.dmg` |
-| macOS (Intel) | `x86_64` | `.dmg` | `ChimSim-v0.3.1-macos-x86_64-{ai,no-ai}.dmg` |
+| Linux (universal) | `x86_64` | AppImage | `ChimSim-v0.3.2-linux-x86_64-{ai,no-ai}.AppImage` |
+| Linux (universal) | `aarch64` | AppImage | `ChimSim-v0.3.2-linux-aarch64-{ai,no-ai}.AppImage` |
+| Debian / Ubuntu / Mint / Pop!_OS | `x86_64` (`amd64`) | `.deb` | `chimsim_0.3.2_amd64-{ai,no-ai}.deb` |
+| Debian / Ubuntu / Mint / Pop!_OS | `aarch64` (`arm64`) | `.deb` | `chimsim_0.3.2_arm64-{ai,no-ai}.deb` |
+| Fedora / RHEL / openSUSE | `x86_64` | `.rpm` | `chimsim-0.3.2-1.x86_64-{ai,no-ai}.rpm` |
+| Fedora / RHEL / openSUSE | `aarch64` | `.rpm` | `chimsim-0.3.2-1.aarch64-{ai,no-ai}.rpm` |
+| Arch / CachyOS / Manjaro / EndeavourOS | `x86_64` | `.pkg.tar.zst` | `chimsim-0.3.2-1-x86_64-{ai,no-ai}.pkg.tar.zst` |
+| Arch / CachyOS / Manjaro / EndeavourOS | `aarch64` | `.pkg.tar.zst` | `chimsim-0.3.2-1-aarch64-{ai,no-ai}.pkg.tar.zst` |
+| Linux (generic archive) | `x86_64` | `.tar.gz` | `ChimSim-v0.3.2-linux-x86_64-{ai,no-ai}.tar.gz` |
+| Linux (generic archive) | `aarch64` | `.tar.gz` | `ChimSim-v0.3.2-linux-aarch64-{ai,no-ai}.tar.gz` |
+| Windows | `x86_64` | Installer (`.exe`) | `ChimSim-v0.3.2-windows-x86_64-{ai,no-ai}-setup.exe` |
+| Windows | `x86_64` | Portable (`.zip`) | `ChimSim-v0.3.2-windows-x86_64-{ai,no-ai}.zip` |
+| macOS (Apple Silicon) | `arm64` | `.dmg` | `ChimSim-v0.3.2-macos-arm64-{ai,no-ai}.dmg` |
+| macOS (Intel) | `x86_64` | `.dmg` | `ChimSim-v0.3.2-macos-x86_64-{ai,no-ai}.dmg` |
 | All platforms | — | SHA-256 checksums | `SHA256SUMS.txt` |
 
 ### Platform Notes
 
 - **Linux `.AppImage`**:
   ```bash
-  chmod +x ChimSim-v0.3.1-linux-x86_64.AppImage
-  ./ChimSim-v0.3.1-linux-x86_64.AppImage
+  chmod +x ChimSim-v0.3.2-linux-x86_64.AppImage
+  ./ChimSim-v0.3.2-linux-x86_64.AppImage
   ```
   If AppImageLauncher intercepts startup on your system, launch with:
   ```bash
-  APPIMAGELAUNCHER_DISABLE=1 ./ChimSim-v0.3.1-linux-x86_64.AppImage
+  APPIMAGELAUNCHER_DISABLE=1 ./ChimSim-v0.3.2-linux-x86_64.AppImage
   ```
-- **Debian / Ubuntu**: `sudo apt install ./chimsim_0.3.1_amd64.deb`
-- **Fedora / RHEL**: `sudo dnf install ./chimsim-0.3.1-1.x86_64.rpm` (openSUSE: `sudo zypper install ./chimsim-0.3.1-1.x86_64.rpm`)
-- **Arch Linux**: `sudo pacman -U ./chimsim-0.3.1-1-x86_64.pkg.tar.zst`
+- **Debian / Ubuntu**: `sudo apt install ./chimsim_0.3.2_amd64.deb`
+- **Fedora / RHEL**: `sudo dnf install ./chimsim-0.3.2-1.x86_64.rpm` (openSUSE: `sudo zypper install ./chimsim-0.3.2-1.x86_64.rpm`)
+- **Arch Linux**: `sudo pacman -U ./chimsim-0.3.2-1-x86_64.pkg.tar.zst`
 - **Linux `.tar.gz`**: extract the archive and run `./install.sh` inside the extracted folder to install into `~/.local`.
-- **Windows**: run `ChimSim-v0.3.1-windows-x86_64-setup.exe` to install for all users with Start Menu entries, or extract `ChimSim-v0.3.1-windows-x86_64.zip` and launch `chimsim.exe`.
+- **Windows**: run `ChimSim-v0.3.2-windows-x86_64-setup.exe` to install for all users with Start Menu entries, or extract `ChimSim-v0.3.2-windows-x86_64.zip` and launch `chimsim.exe`.
 - **macOS**: open the `.dmg` for your architecture and drag `ChimSim.app` into `Applications`. Because releases are ad-hoc signed rather than Apple-notarized, macOS Gatekeeper may block the first launch; clear the quarantine attribute after copying:
   ```bash
   xattr -cr /Applications/ChimSim.app
@@ -75,7 +75,7 @@ On Debian/Ubuntu Linux, install the native windowing and graphics development he
 
 ```bash
 sudo apt-get update && sudo apt-get install -y --no-install-recommends \
-  pkg-config cmake g++ libclang-dev libvulkan-dev glslc \
+  pkg-config cmake g++ libclang-dev libvulkan-dev glslc spirv-headers \
   libx11-dev libxcb-render0-dev libxcb-shape0-dev \
   libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev \
   libfontconfig1-dev
