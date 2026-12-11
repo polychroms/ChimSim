@@ -8,8 +8,15 @@ description = "Pure 2D chemistry equation & experiment calculator with periodic 
 
 [dependencies]
 eframe = "0.31.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 candle-core = "0.11.1"
 candle-transformers = "0.11.1"
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 # Pinned to 3.5.0 so `rustls` uses `ring` + `webpki-roots` (3.6.0 switched to `aws-lc-sys`, which pulls in CMake).
 ureq = { version = "=3.5.0", default-features = false, features = ["rustls", "gzip"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Document", "Element", "HtmlCanvasElement", "Window"] }

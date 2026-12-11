@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
 
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
@@ -24,7 +23,7 @@ use crate::ui_ptable::PTableState;
 use crate::ui_style::{badge, draw_mass_bar, formula_job, install_fonts, Palette, PickerAction};
 
 const R_ATM: f64 = 0.082_057_366;
-const TOAST_TTL: Duration = Duration::from_millis(3500);
+const TOAST_TTL_SECS: f64 = 3.5;
 
 const SHOWCASE_EXAMPLES: &[(&str, &str, &str)] = &[
     ("Thermite", "Termit", "Fe2O3(s) + Al(s) -> Fe(s) + Al2O3(s)"),
@@ -223,7 +222,8 @@ pub struct ChimSimApp {
     show_ai_settings: bool,
     custom_gguf_buf: String,
 
-    toast: Option<(String, Instant)>,
+    now_secs: f64,
+    toast: Option<(String, f64)>,
 }
 
 impl ChimSimApp {
@@ -329,6 +329,7 @@ impl ChimSimApp {
             show_ai_settings: false,
             custom_gguf_buf: String::new(),
 
+            now_secs: 0.0,
             toast: None,
         };
 
@@ -349,7 +350,7 @@ impl ChimSimApp {
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
+        self.toast = Some((msg.into(), self.now_secs));
     }
 
     fn remember_current_inputs(&mut self) {
@@ -1074,11 +1075,11 @@ impl ChimSimApp {
 
     fn draw_status_bar(&mut self, ctx: &egui::Context, pal: &Palette) {
         if let Some((_, created)) = &self.toast {
-            let elapsed = created.elapsed();
-            if elapsed >= TOAST_TTL {
+            let elapsed = (self.now_secs - *created).max(0.0);
+            if elapsed >= TOAST_TTL_SECS {
                 self.toast = None;
             } else {
-                ctx.request_repaint_after(TOAST_TTL - elapsed);
+                ctx.request_repaint_after_secs((TOAST_TTL_SECS - elapsed) as f32);
             }
         }
 
@@ -1697,6 +1698,37 @@ impl ChimSimApp {
 
     fn draw_ai_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
         let lang = self.lang;
+        if cfg!(target_arch = "wasm32") {
+            card_frame(pal, Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(lang.pick("AI DESCRIPTION", "DESCRIERE AI"))
+                            .size(10.6)
+                            .strong()
+                            .color(pal.muted),
+                    );
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "Local Qwen2.5-0.5B CPU inference is available in the native desktop builds:",
+                            "Inferența locală Qwen2.5-0.5B pe CPU este disponibilă în versiunile desktop:",
+                        ))
+                        .size(11.3)
+                        .color(pal.muted),
+                    );
+                    ui.hyperlink_to(
+                        lang.pick("Download Desktop Release", "Descarcă versiunea desktop"),
+                        "https://github.com/polychroms/ChimSim/releases",
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("×").clicked() {
+                            self.show_ai_panel = false;
+                        }
+                    });
+                });
+            });
+            return;
+        }
         let phase = self.llm.phase().clone();
         let busy = self.llm.is_busy();
         let available = self.llm.is_model_available();
@@ -3655,6 +3687,7 @@ impl ChimSimApp {
 
 impl eframe::App for ChimSimApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.now_secs = ctx.input(|i| i.time);
         self.llm.poll();
         let pal = self.palette();
         if self.applied_dark_mode != Some(self.dark_mode) {

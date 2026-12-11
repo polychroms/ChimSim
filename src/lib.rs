@@ -2,6 +2,10 @@ pub mod app;
 pub mod elements;
 pub mod engine;
 pub mod i18n;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod llm;
+#[cfg(target_arch = "wasm32")]
+#[path = "llm_wasm.rs"]
 pub mod llm;
 pub mod reactions;
 mod ro_elements;

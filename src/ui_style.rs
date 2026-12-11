@@ -243,55 +243,69 @@ impl Palette {
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
-    const SANS_CANDIDATES: &[&str] = &[
-        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/Library/Fonts/Arial.ttf",
-        "C:\\Windows\\Fonts\\segoeui.ttf",
-        "C:\\Windows\\Fonts\\arial.ttf",
-    ];
-    const MATH_CANDIDATES: &[&str] = &[
-        "/usr/share/fonts/noto/NotoSansMath-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
-        "C:\\Windows\\Fonts\\seguisym.ttf",
-    ];
+    // Embedded subset of Noto Sans (SIL OFL 1.1) covering Latin, Romanian diacritics, Greek, arrows, and math symbols.
+    const EMBEDDED_FONT: &[u8] = include_bytes!("../assets/noto-chem.ttf");
 
     let mut defs = FontDefinitions::default();
-    let mut added = false;
+    defs.font_data.insert(
+        "noto_chem".to_owned(),
+        Arc::new(FontData::from_static(EMBEDDED_FONT)),
+    );
+    defs.families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .push("noto_chem".to_owned());
+    defs.families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .push("noto_chem".to_owned());
 
-    for (key, list) in [
-        ("unicode_fallback", SANS_CANDIDATES),
-        ("math_fallback", MATH_CANDIDATES),
-    ] {
-        for path in list {
-            if let Ok(bytes) = std::fs::read(path) {
-                defs.font_data
-                    .insert(key.to_owned(), Arc::new(FontData::from_owned(bytes)));
-                defs.families
-                    .entry(FontFamily::Proportional)
-                    .or_default()
-                    .push(key.to_owned());
-                defs.families
-                    .entry(FontFamily::Monospace)
-                    .or_default()
-                    .push(key.to_owned());
-                added = true;
-                break;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        const SANS_CANDIDATES: &[&str] = &[
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/Library/Fonts/Arial.ttf",
+            "C:\\Windows\\Fonts\\segoeui.ttf",
+            "C:\\Windows\\Fonts\\arial.ttf",
+        ];
+        const MATH_CANDIDATES: &[&str] = &[
+            "/usr/share/fonts/noto/NotoSansMath-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+            "C:\\Windows\\Fonts\\seguisym.ttf",
+        ];
+
+        for (key, list) in [
+            ("unicode_fallback", SANS_CANDIDATES),
+            ("math_fallback", MATH_CANDIDATES),
+        ] {
+            for path in list {
+                if let Ok(bytes) = std::fs::read(path) {
+                    defs.font_data
+                        .insert(key.to_owned(), Arc::new(FontData::from_owned(bytes)));
+                    defs.families
+                        .entry(FontFamily::Proportional)
+                        .or_default()
+                        .push(key.to_owned());
+                    defs.families
+                        .entry(FontFamily::Monospace)
+                        .or_default()
+                        .push(key.to_owned());
+                    break;
+                }
             }
         }
     }
 
-    if added {
-        ctx.set_fonts(defs);
-    }
+    ctx.set_fonts(defs);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

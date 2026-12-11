@@ -94,6 +94,16 @@ Run the test suite across all targets:
 cargo test --all-targets
 ```
 
+## Web / Container (GHCR)
+
+A WebAssembly build of the same `egui` app (served via `nginx:1.27-alpine`, multi-arch `linux/amd64` and `linux/arm64`) is published to GitHub Container Registry:
+
+```bash
+docker run -d --name chimsim --restart unless-stopped -p 8091:80 ghcr.io/polychroms/chimsim:latest
+```
+
+Then open `http://localhost:8091`. Note: in-process `Qwen2.5-0.5B-Instruct` CPU inference is desktop-only; the web build displays a link to GitHub Releases.
+
 ## License
 
-ChimSim is released under the [MIT License](LICENSE). The optional **Qwen2.5-0.5B-Instruct** model downloaded at runtime is distributed separately under the Apache-2.0 License.
+ChimSim is released under the [MIT License](LICENSE). The optional **Qwen2.5-0.5B-Instruct** model downloaded at runtime is distributed separately under the Apache-2.0 License, and `assets/noto-chem.ttf` is a subset of Noto Sans licensed under the SIL Open Font License 1.1.
