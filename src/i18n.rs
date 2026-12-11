@@ -55,7 +55,10 @@ pub fn substance_ro_raw(id: &str) -> Option<Triplet> {
 }
 
 pub fn reaction_ro_raw(id: &str) -> Option<Triplet> {
-    rxn_ro_map().get(id).copied()
+    rxn_ro_map()
+        .get(id)
+        .copied()
+        .or_else(|| crate::reactions::generated_ro_raw(id))
 }
 
 /// Official Romanian names ordered strictly by atomic number Z = 1..=118.
@@ -632,12 +635,13 @@ mod tests {
     fn romanian_reactions_complete_and_exact() {
         let map = rxn_ro_map();
         assert_eq!(ro_reactions::ENTRIES.len(), map.len(), "duplicate reaction ID in ro_reactions.rs");
-        assert_eq!(map.len(), reactions::REACTIONS.len(), "reaction translation count mismatch");
-        for r in reactions::REACTIONS {
-            let (name, _, _) = map
-                .get(r.id)
+        assert_eq!(map.len(), reactions::REACTIONS.len(), "curated reaction translation count mismatch");
+        for r in reactions::all() {
+            let (name, cond, obs) = reaction_ro_raw(r.id)
                 .unwrap_or_else(|| panic!("missing Romanian translation for reaction '{}'", r.id));
             assert!(!name.trim().is_empty(), "empty Romanian name for reaction '{}'", r.id);
+            assert!(!cond.trim().is_empty(), "empty Romanian conditions for reaction '{}'", r.id);
+            assert!(!obs.trim().is_empty(), "empty Romanian observations for reaction '{}'", r.id);
         }
     }
 

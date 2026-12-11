@@ -12,6 +12,7 @@ pub mod llm;
 #[path = "llm_wasm.rs"]
 pub mod llm;
 pub mod reactions;
+pub mod rxn_gen;
 mod ro_elements;
 mod ro_reactions;
 mod ro_sub_core_a;

@@ -1,3 +1,6 @@
+use std::sync::OnceLock;
+
+use crate::rxn_gen::{self, ReactionCatalog, RoTriplet};
 use crate::types::{ReactionCategory, ReactionDef};
 use ReactionCategory::*;
 
@@ -3715,7 +3718,24 @@ pub const REACTIONS: &[ReactionDef] = &[
     ),
 ];
 
-/// Look up a curated reaction definition by its unique identifier.
+static CATALOG: OnceLock<ReactionCatalog> = OnceLock::new();
+
+fn catalog() -> &'static ReactionCatalog {
+    CATALOG.get_or_init(rxn_gen::build_catalog)
+}
+
+/// Full reaction preset library (hand-curated `REACTIONS` followed by generated domain catalogs).
+pub fn all() -> &'static [ReactionDef] {
+    &catalog().all
+}
+
+/// Look up any reaction preset definition by its unique identifier.
 pub fn by_id(id: &str) -> Option<&'static ReactionDef> {
-    REACTIONS.iter().find(|r| r.id == id)
+    let cat = catalog();
+    cat.by_id.get(id).map(|&idx| &cat.all[idx])
+}
+
+/// Look up Romanian translation triplet `(name, conditions, observations)` for a generated preset.
+pub fn generated_ro_raw(id: &str) -> Option<RoTriplet> {
+    catalog().generated_ro.get(id).copied()
 }

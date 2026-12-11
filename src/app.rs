@@ -121,20 +121,26 @@ impl DilutionField {
 }
 
 struct CachedReaction {
-    balanced: Option<BalancedEquation>,
+    balanced: OnceLock<Option<BalancedEquation>>,
     search_blob: String,
     participant_canon: Vec<String>,
+}
+
+impl CachedReaction {
+    fn balanced(&self, rxn: &ReactionDef) -> Option<&BalancedEquation> {
+        self.balanced
+            .get_or_init(|| engine::balance_species(rxn.reactants, rxn.products, rxn.reversible).ok())
+            .as_ref()
+    }
 }
 
 static REACTION_CACHE: OnceLock<Vec<CachedReaction>> = OnceLock::new();
 
 fn reaction_cache() -> &'static [CachedReaction] {
     REACTION_CACHE.get_or_init(|| {
-        reactions::REACTIONS
+        reactions::all()
             .iter()
             .map(|rxn| {
-                let balanced =
-                    engine::balance_species(rxn.reactants, rxn.products, rxn.reversible).ok();
                 let (ro_name, ro_cond, ro_obs) = i18n::reaction_ro_raw(rxn.id).unwrap_or(("", "", ""));
                 let mut blob = format!(
                     "{} {} {} {} {} {} {} {} {} {}",
@@ -160,7 +166,7 @@ fn reaction_cache() -> &'static [CachedReaction] {
                     participant_canon.push(canon.to_ascii_lowercase());
                 }
                 CachedReaction {
-                    balanced,
+                    balanced: OnceLock::new(),
                     search_blob: i18n::fold_diacritics(&blob),
                     participant_canon,
                 }
@@ -1571,7 +1577,7 @@ impl ChimSimApp {
         let mut exact_hits = Vec::new();
         let mut other_hits = Vec::new();
 
-        for (idx, rxn) in reactions::REACTIONS.iter().enumerate() {
+        for (idx, rxn) in reactions::all().iter().enumerate() {
             if let Some(cat) = self.rxn_category {
                 if rxn.category != cat {
                     continue;
@@ -1594,7 +1600,7 @@ impl ChimSimApp {
 
     fn draw_top_bar(&mut self, ctx: &egui::Context, pal: &Palette) {
         let sub_count = substances::all().len();
-        let rxn_count = reactions::REACTIONS.len();
+        let rxn_count = reactions::all().len();
         let mut cond_changed = false;
 
         let frame = Frame {
@@ -1875,7 +1881,7 @@ impl ChimSimApp {
                             "{} {} · {total_subs} (+{db_count} DB) · {} {} · {:.1} °C",
                             elements::ELEMENTS.len(),
                             lang.pick("elem", "elem"),
-                            reactions::REACTIONS.len(),
+                            reactions::all().len(),
                             lang.pick("rxn", "reacții"),
                             self.temp_c,
                         )
@@ -1885,7 +1891,7 @@ impl ChimSimApp {
                             elements::ELEMENTS.len(),
                             lang.pick("elem", "elem"),
                             lang.pick("subst", "subst"),
-                            reactions::REACTIONS.len(),
+                            reactions::all().len(),
                             lang.pick("rxn", "reacții"),
                             self.temp_c,
                         )
@@ -3823,7 +3829,7 @@ impl ChimSimApp {
     fn draw_reactions_tab(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let lang = self.lang;
         self.ensure_rxn_filter();
-        let total = reactions::REACTIONS.len();
+        let total = reactions::all().len();
         let matched = self.rxn_filtered.len();
         let mut to_load: Option<&'static ReactionDef> = None;
 
@@ -3920,7 +3926,7 @@ impl ChimSimApp {
                 ui.spacing_mut().item_spacing.y = 5.0;
                 for pos in range {
                     let rxn_idx = self.rxn_filtered[pos];
-                    let rxn = &reactions::REACTIONS[rxn_idx];
+                    let rxn = &reactions::all()[rxn_idx];
                     let cached = &cache[rxn_idx];
                     let cat_fg = reaction_category_color(rxn.category, pal);
 
@@ -3974,7 +3980,8 @@ impl ChimSimApp {
                             });
                         });
 
-                        let eq_resp = if let Some(eq) = &cached.balanced {
+                        let eq_opt = cached.balanced(rxn);
+                        let eq_resp = if let Some(eq) = eq_opt {
                             ui.add(egui::Label::new(equation_job(eq, 13.0, pal, true)).truncate())
                         } else {
                             ui.add(
@@ -3987,7 +3994,7 @@ impl ChimSimApp {
                                 .truncate(),
                             )
                         };
-                        if let Some(eq) = &cached.balanced {
+                        if let Some(eq) = eq_opt {
                             eq_resp.on_hover_text(eq.format_plain(true));
                         }
 
@@ -5402,7 +5409,7 @@ fn find_matching_curated(eq: &BalancedEquation) -> Option<&'static ReactionDef> 
     lhs.sort();
     rhs.sort();
 
-    reactions::REACTIONS.iter().find(|rxn| {
+    reactions::all().iter().find(|rxn| {
         if rxn.reactants.len() != lhs.len() || rxn.products.len() != rhs.len() {
             return false;
         }

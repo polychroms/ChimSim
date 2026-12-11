@@ -1478,6 +1478,62 @@ fn build_hydrate_note(
     }
 }
 
+struct IndexedRxn {
+    r_exact: BTreeSet<String>,
+    r_stripped: BTreeSet<String>,
+    stripped_to_rxn: BTreeMap<String, String>,
+    aq_count: usize,
+}
+
+struct MatchIndex {
+    entries: Vec<IndexedRxn>,
+    by_stripped: std::collections::HashMap<String, Vec<usize>>,
+}
+
+static MATCH_INDEX: std::sync::OnceLock<MatchIndex> = std::sync::OnceLock::new();
+
+fn match_index() -> &'static MatchIndex {
+    MATCH_INDEX.get_or_init(|| {
+        let rxns = reactions::all();
+        let mut entries = Vec::with_capacity(rxns.len());
+        let mut by_stripped: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::with_capacity(2048);
+
+        for (idx, rxn) in rxns.iter().enumerate() {
+            let mut r_exact = BTreeSet::new();
+            let mut r_stripped = BTreeSet::new();
+            let mut stripped_to_rxn = BTreeMap::new();
+            let mut aq_count = 0usize;
+
+            for &(formula, phase_code) in rxn.reactants {
+                let canon = canonical_formula(formula);
+                let stripped = strip_hydrate(&canon);
+                stripped_to_rxn
+                    .entry(stripped.clone())
+                    .or_insert_with(|| canon.clone());
+                r_exact.insert(canon);
+                r_stripped.insert(stripped);
+                if Phase::from_code(phase_code) == Phase::Aqueous {
+                    aq_count += 1;
+                }
+            }
+            for f in &r_stripped {
+                by_stripped.entry(f.clone()).or_default().push(idx);
+            }
+            entries.push(IndexedRxn {
+                r_exact,
+                r_stripped,
+                stripped_to_rxn,
+                aq_count,
+            });
+        }
+        MatchIndex {
+            entries,
+            by_stripped,
+        }
+    })
+}
+
 pub fn match_reactions(reactant_formulas: &[String]) -> ReactionMatches {
     let mut user_exact = BTreeSet::new();
     let mut user_stripped = BTreeSet::new();
@@ -1509,33 +1565,34 @@ pub fn match_reactions(reactant_formulas: &[String]) -> ReactionMatches {
     let mut user_no_h2o = user_stripped.clone();
     let has_water = user_no_h2o.remove("H2O");
 
-    let mut exact = Vec::new();
-    let mut subset = Vec::new();
-    let mut suggestions: Vec<(usize, usize, ReactionMatch)> = Vec::new();
-
-    for rxn in reactions::REACTIONS {
-        let mut r_exact = BTreeSet::new();
-        let mut r_stripped = BTreeSet::new();
-        let mut stripped_to_rxn = BTreeMap::new();
-        let mut aq_count = 0usize;
-
-        for &(formula, phase_code) in rxn.reactants {
-            let canon = canonical_formula(formula);
-            let stripped = strip_hydrate(&canon);
-            stripped_to_rxn
-                .entry(stripped.clone())
-                .or_insert_with(|| canon.clone());
-            r_exact.insert(canon);
-            r_stripped.insert(stripped);
-            if Phase::from_code(phase_code) == Phase::Aqueous {
-                aq_count += 1;
+    let rxns = reactions::all();
+    let mindex = match_index();
+    let mut seen = vec![false; rxns.len()];
+    let mut candidates = Vec::new();
+    for f in &user_stripped {
+        if let Some(list) = mindex.by_stripped.get(f) {
+            for &idx in list {
+                if !seen[idx] {
+                    seen[idx] = true;
+                    candidates.push(idx);
+                }
             }
         }
-        if r_stripped.is_empty() {
+    }
+
+    let mut exact = Vec::new();
+    let mut subset = Vec::new();
+    // Sort suggestion candidates before calling balance_species to keep matching <1ms at 5,000+ presets.
+    let mut sug_cands: Vec<(usize, usize, usize, usize)> = Vec::new();
+
+    for idx in candidates {
+        let rxn = &rxns[idx];
+        let ir = &mindex.entries[idx];
+        if ir.r_stripped.is_empty() {
             continue;
         }
 
-        if r_exact == user_exact {
+        if ir.r_exact == user_exact {
             if let Ok(balanced) = balance_species(rxn.reactants, rxn.products, rxn.reversible) {
                 exact.push(ReactionMatch {
                     reaction: rxn,
@@ -1548,35 +1605,39 @@ pub fn match_reactions(reactant_formulas: &[String]) -> ReactionMatches {
             continue;
         }
 
-        if r_stripped == user_stripped {
+        if ir.r_stripped == user_stripped {
             if let Ok(balanced) = balance_species(rxn.reactants, rxn.products, rxn.reversible) {
                 exact.push(ReactionMatch {
                     reaction: rxn,
                     balanced,
                     spectators: Vec::new(),
                     missing: Vec::new(),
-                    hydrated_note: build_hydrate_note(&r_exact, &r_stripped, &hydrated_inputs),
+                    hydrated_note: build_hydrate_note(&ir.r_exact, &ir.r_stripped, &hydrated_inputs),
                 });
             }
             continue;
         }
 
-        if has_water && aq_count >= 2 && !r_stripped.contains("H2O") && r_stripped == user_no_h2o {
+        if has_water
+            && ir.aq_count >= 2
+            && !ir.r_stripped.contains("H2O")
+            && ir.r_stripped == user_no_h2o
+        {
             if let Ok(balanced) = balance_species(rxn.reactants, rxn.products, rxn.reversible) {
                 exact.push(ReactionMatch {
                     reaction: rxn,
                     balanced,
                     spectators: vec!["H2O".to_owned()],
                     missing: Vec::new(),
-                    hydrated_note: build_hydrate_note(&r_exact, &r_stripped, &hydrated_inputs),
+                    hydrated_note: build_hydrate_note(&ir.r_exact, &ir.r_stripped, &hydrated_inputs),
                 });
             }
             continue;
         }
 
-        if r_exact.is_subset(&user_exact) && r_exact.len() < user_exact.len() {
+        if ir.r_exact.is_subset(&user_exact) && ir.r_exact.len() < user_exact.len() {
             if let Ok(balanced) = balance_species(rxn.reactants, rxn.products, rxn.reversible) {
-                let spectators = user_exact.difference(&r_exact).cloned().collect();
+                let spectators = user_exact.difference(&ir.r_exact).cloned().collect();
                 subset.push(ReactionMatch {
                     reaction: rxn,
                     balanced,
@@ -1588,10 +1649,10 @@ pub fn match_reactions(reactant_formulas: &[String]) -> ReactionMatches {
             continue;
         }
 
-        if r_stripped.is_subset(&user_stripped) && r_stripped.len() < user_stripped.len() {
+        if ir.r_stripped.is_subset(&user_stripped) && ir.r_stripped.len() < user_stripped.len() {
             if let Ok(balanced) = balance_species(rxn.reactants, rxn.products, rxn.reversible) {
                 let spectators = user_stripped
-                    .difference(&r_stripped)
+                    .difference(&ir.r_stripped)
                     .map(|s| hydrated_inputs.get(s).cloned().unwrap_or_else(|| s.clone()))
                     .collect();
                 subset.push(ReactionMatch {
@@ -1599,42 +1660,23 @@ pub fn match_reactions(reactant_formulas: &[String]) -> ReactionMatches {
                     balanced,
                     spectators,
                     missing: Vec::new(),
-                    hydrated_note: build_hydrate_note(&r_exact, &r_stripped, &hydrated_inputs),
+                    hydrated_note: build_hydrate_note(&ir.r_exact, &ir.r_stripped, &hydrated_inputs),
                 });
             }
             continue;
         }
 
-        let overlap = user_stripped.intersection(&r_stripped).count();
-        let missing: Vec<String> = r_stripped
-            .difference(&user_stripped)
-            .map(|s| stripped_to_rxn.get(s).cloned().unwrap_or_else(|| s.clone()))
-            .collect();
+        let overlap = user_stripped.intersection(&ir.r_stripped).count();
+        let miss_len = ir.r_stripped.len().saturating_sub(overlap);
         let qualifies = overlap > 0
-            && !missing.is_empty()
-            && (user_stripped.is_subset(&r_stripped)
+            && miss_len > 0
+            && (user_stripped.is_subset(&ir.r_stripped)
                 || (user_stripped.len() >= 2
                     && overlap >= user_stripped.len() - 1
-                    && missing.len() <= 2));
+                    && miss_len <= 2));
         if qualifies {
-            if let Ok(balanced) = balance_species(rxn.reactants, rxn.products, rxn.reversible) {
-                let spectators = user_stripped
-                    .difference(&r_stripped)
-                    .map(|s| hydrated_inputs.get(s).cloned().unwrap_or_else(|| s.clone()))
-                    .collect();
-                let miss_len = missing.len();
-                suggestions.push((
-                    miss_len,
-                    overlap,
-                    ReactionMatch {
-                        reaction: rxn,
-                        balanced,
-                        spectators,
-                        missing,
-                        hydrated_note: build_hydrate_note(&r_exact, &r_stripped, &hydrated_inputs),
-                    },
-                ));
-            }
+            let spec_len = user_stripped.len().saturating_sub(overlap);
+            sug_cands.push((miss_len, overlap, spec_len, idx));
         }
     }
 
@@ -1657,13 +1699,38 @@ pub fn match_reactions(reactant_formulas: &[String]) -> ReactionMatches {
     });
     subset.truncate(30);
 
-    suggestions.sort_by(|a, b| {
+    sug_cands.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.spectators.len().cmp(&b.2.spectators.len()))
-            .then_with(|| a.2.reaction.name.cmp(b.2.reaction.name))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| rxns[a.3].name.cmp(rxns[b.3].name))
     });
-    let suggestions = suggestions.into_iter().take(20).map(|(_, _, m)| m).collect();
+    let mut suggestions = Vec::with_capacity(20);
+    for (_, _, _, idx) in sug_cands.into_iter().take(24) {
+        let rxn = &rxns[idx];
+        let ir = &mindex.entries[idx];
+        if let Ok(balanced) = balance_species(rxn.reactants, rxn.products, rxn.reversible) {
+            let missing: Vec<String> = ir
+                .r_stripped
+                .difference(&user_stripped)
+                .map(|s| ir.stripped_to_rxn.get(s).cloned().unwrap_or_else(|| s.clone()))
+                .collect();
+            let spectators = user_stripped
+                .difference(&ir.r_stripped)
+                .map(|s| hydrated_inputs.get(s).cloned().unwrap_or_else(|| s.clone()))
+                .collect();
+            suggestions.push(ReactionMatch {
+                reaction: rxn,
+                balanced,
+                spectators,
+                missing,
+                hydrated_note: build_hydrate_note(&ir.r_exact, &ir.r_stripped, &hydrated_inputs),
+            });
+            if suggestions.len() >= 20 {
+                break;
+            }
+        }
+    }
 
     ReactionMatches {
         exact,
@@ -2754,7 +2821,7 @@ mod tests {
 
     #[test]
     fn all_reactions_uniquely_balance() {
-        let rxns = reactions::REACTIONS;
+        let rxns = reactions::all();
         assert!(
             rxns.len() >= 200,
             "Expected at least 200 reactions, found {}",
