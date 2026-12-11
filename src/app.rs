@@ -3690,7 +3690,15 @@ impl eframe::App for ChimSimApp {
         self.now_secs = ctx.input(|i| i.time);
         self.llm.poll();
         let pal = self.palette();
-        if self.applied_dark_mode != Some(self.dark_mode) {
+        if self.applied_dark_mode != Some(self.dark_mode)
+            || ctx.style().visuals.panel_fill != pal.bg
+            || ctx.style().visuals.dark_mode != self.dark_mode
+        {
+            ctx.set_theme(if self.dark_mode {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
             pal.apply(ctx);
             self.applied_dark_mode = Some(self.dark_mode);
         }

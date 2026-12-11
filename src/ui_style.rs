@@ -243,22 +243,23 @@ impl Palette {
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
-    // Embedded subset of Noto Sans (SIL OFL 1.1) covering Latin, Romanian diacritics, Greek, arrows, and math symbols.
+    // Embedded subsets of Noto Sans & Noto Sans Math (SIL OFL 1.1) for Latin, Romanian diacritics, Greek, and reaction arrows.
     const EMBEDDED_FONT: &[u8] = include_bytes!("../assets/noto-chem.ttf");
+    const EMBEDDED_ARROWS: &[u8] = include_bytes!("../assets/noto-arrows.ttf");
 
     let mut defs = FontDefinitions::default();
-    defs.font_data.insert(
-        "noto_chem".to_owned(),
-        Arc::new(FontData::from_static(EMBEDDED_FONT)),
-    );
-    defs.families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .push("noto_chem".to_owned());
-    defs.families
-        .entry(FontFamily::Monospace)
-        .or_default()
-        .push("noto_chem".to_owned());
+    for (key, bytes) in [("noto_chem", EMBEDDED_FONT), ("noto_arrows", EMBEDDED_ARROWS)] {
+        defs.font_data
+            .insert(key.to_owned(), Arc::new(FontData::from_static(bytes)));
+        defs.families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .push(key.to_owned());
+        defs.families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push(key.to_owned());
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     {
