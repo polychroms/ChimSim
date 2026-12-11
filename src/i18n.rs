@@ -364,6 +364,8 @@ impl Lang {
             }
             (Self::En, LlmPhase::Loading) => "Loading model…".to_owned(),
             (Self::Ro, LlmPhase::Loading) => "Se încarcă modelul…".to_owned(),
+            (Self::En, LlmPhase::Generating { tokens: 0 }) => "Generating…".to_owned(),
+            (Self::Ro, LlmPhase::Generating { tokens: 0 }) => "Se generează…".to_owned(),
             (Self::En, LlmPhase::Generating { tokens }) => format!("Generating ({tokens} tok)"),
             (Self::Ro, LlmPhase::Generating { tokens }) => format!("Se generează ({tokens} tok)"),
             (Self::En, LlmPhase::Error(_)) => "Error".to_owned(),

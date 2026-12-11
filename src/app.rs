@@ -1563,7 +1563,10 @@ impl ChimSimApp {
                             self.show_ai_panel = false;
                         } else {
                             self.show_ai_panel = true;
-                            if self.llm.is_model_available() && !self.llm.is_busy() && self.llm.output().is_empty() {
+                            if (cfg!(target_arch = "wasm32") || self.llm.is_model_available())
+                                && !self.llm.is_busy()
+                                && self.llm.output().is_empty()
+                            {
                                 trigger_ai = true;
                             }
                         }
@@ -1698,36 +1701,44 @@ impl ChimSimApp {
 
     fn draw_ai_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
         let lang = self.lang;
-        if cfg!(target_arch = "wasm32") {
-            card_frame(pal, Margin::symmetric(10, 6)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(lang.pick("AI DESCRIPTION", "DESCRIERE AI"))
-                            .size(10.6)
-                            .strong()
+        let is_web = cfg!(target_arch = "wasm32");
+        if is_web {
+            self.llm.ensure_probed(ctx);
+            if !self.llm.is_model_available()
+                && !self.llm.is_busy()
+                && !matches!(self.llm.phase(), LlmPhase::Error(_))
+                && self.llm.output().is_empty()
+            {
+                card_frame(pal, Margin::symmetric(10, 6)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(lang.pick("AI DESCRIPTION", "DESCRIERE AI"))
+                                .size(10.6)
+                                .strong()
+                                .color(pal.muted),
+                        );
+                        ui.label(
+                            RichText::new(lang.pick(
+                                "No GPU AI backend configured (set AI_UPSTREAM), or run locally on CPU in desktop builds:",
+                                "Niciun server AI configurat (setează AI_UPSTREAM), sau rulează local pe CPU în versiunea desktop:",
+                            ))
+                            .size(11.2)
                             .color(pal.muted),
-                    );
-                    ui.label(
-                        RichText::new(lang.pick(
-                            "Local Qwen2.5-0.5B CPU inference is available in the native desktop builds:",
-                            "Inferența locală Qwen2.5-0.5B pe CPU este disponibilă în versiunile desktop:",
-                        ))
-                        .size(11.3)
-                        .color(pal.muted),
-                    );
-                    ui.hyperlink_to(
-                        lang.pick("Download Desktop Release", "Descarcă versiunea desktop"),
-                        "https://github.com/polychroms/ChimSim/releases",
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("×").clicked() {
-                            self.show_ai_panel = false;
-                        }
+                        );
+                        ui.hyperlink_to(
+                            lang.pick("Download Desktop Release", "Descarcă versiunea desktop"),
+                            "https://github.com/polychroms/ChimSim/releases",
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                self.show_ai_panel = false;
+                            }
+                        });
                     });
                 });
-            });
-            return;
+                return;
+            }
         }
         let phase = self.llm.phase().clone();
         let busy = self.llm.is_busy();
@@ -1767,7 +1778,7 @@ impl ChimSimApp {
                         .color(pal.muted),
                 );
                 ui.label(
-                    RichText::new("Qwen2.5-0.5B-Instruct (Q4_K_M)")
+                    RichText::new(self.llm.display_model())
                         .size(10.5)
                         .family(FontFamily::Monospace)
                         .color(pal.muted),
@@ -1793,14 +1804,16 @@ impl ChimSimApp {
                         do_close = true;
                     }
 
-                    let cfg_btn = flat_button(
-                        lang.pick("Model", "Model"),
-                        if self.show_ai_settings { pal.accent } else { pal.muted },
-                        if self.show_ai_settings { pal.accent_soft } else { pal.panel_alt },
-                        if self.show_ai_settings { pal.accent } else { pal.border },
-                    );
-                    if ui.add(cfg_btn).clicked() {
-                        self.show_ai_settings = !self.show_ai_settings;
+                    if !is_web {
+                        let cfg_btn = flat_button(
+                            lang.pick("Model", "Model"),
+                            if self.show_ai_settings { pal.accent } else { pal.muted },
+                            if self.show_ai_settings { pal.accent_soft } else { pal.panel_alt },
+                            if self.show_ai_settings { pal.accent } else { pal.border },
+                        );
+                        if ui.add(cfg_btn).clicked() {
+                            self.show_ai_settings = !self.show_ai_settings;
+                        }
                     }
 
                     if busy {

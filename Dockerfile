@@ -31,7 +31,11 @@ LABEL org.opencontainers.image.source="https://github.com/polychroms/ChimSim" \
       org.opencontainers.image.title="ChimSim Web" \
       org.opencontainers.image.description="Pure-Rust 2D chemistry equation calculator compiled to WebAssembly"
 
+ENV AI_UPSTREAM="" \
+    AI_MODEL="qwen2.5-0.5b-instruct-q4_k_m.gguf"
+
 COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY --chmod=0755 web/docker-entrypoint-ai.sh /docker-entrypoint.d/40-chimsim-ai.sh
 COPY --from=builder /out /usr/share/nginx/html
 
 EXPOSE 80

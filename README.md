@@ -102,7 +102,15 @@ A WebAssembly build of the same `egui` app (served via `nginx:1.27-alpine`, mult
 docker run -d --name chimsim --restart unless-stopped -p 8091:80 ghcr.io/polychroms/chimsim:latest
 ```
 
-Then open `http://localhost:8091`. Note: in-process `Qwen2.5-0.5B-Instruct` CPU inference is desktop-only; the web build displays a link to GitHub Releases.
+Then open `http://localhost:8091`. To enable AI reaction descriptions in the web app backed by a local OpenAI-compatible GPU server (e.g. LocalAI or Ollama), pass `AI_UPSTREAM` and `AI_MODEL`:
+
+```bash
+docker run -d --name chimsim-web --restart unless-stopped \
+  --network localai_default -p 8091:80 \
+  -e AI_UPSTREAM=http://localai:8080 \
+  -e AI_MODEL=qwen2.5-0.5b-instruct-q4_k_m.gguf \
+  ghcr.io/polychroms/chimsim:latest
+```
 
 ## License
 

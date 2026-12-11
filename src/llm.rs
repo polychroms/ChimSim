@@ -208,6 +208,12 @@ impl LlmManager {
         &self.cache_dir
     }
 
+    pub fn display_model(&self) -> &str {
+        "Qwen2.5-0.5B-Instruct (Q4_K_M)"
+    }
+
+    pub fn ensure_probed(&mut self, _repaint: &eframe::egui::Context) {}
+
     pub fn default_model_path(&self) -> PathBuf {
         self.cache_dir.join(MODEL_FILENAME)
     }
