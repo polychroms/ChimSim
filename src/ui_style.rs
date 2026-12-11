@@ -841,9 +841,9 @@ pub fn draw_logo_mark(painter: &egui::Painter, rect: Rect) {
     let s = rect.width().min(rect.height()) / 256.0;
     let origin = rect.center() - Vec2::splat(128.0 * s);
     let p = |x: f32, y: f32| Pos2::new(origin.x + x * s, origin.y + y * s);
-    let r = CornerRadius::same((52.0 * s).round().max(3.0) as u8);
-
-    painter.rect_filled(rect, r, Color32::from_rgb(0x13, 0x1b, 0x25));
+    let bg = Color32::from_rgb(0x13, 0x1b, 0x25);
+    let r = CornerRadius::same((54.0 * s).round().max(4.0) as u8);
+    painter.rect_filled(rect, r, bg);
     painter.rect_stroke(
         rect,
         r,
@@ -864,7 +864,7 @@ pub fn draw_logo_mark(painter: &egui::Painter, rect: Rect) {
     let blue = Color32::from_rgb(0x3b, 0x9e, 0xff);
     let cyan = Color32::from_rgb(0x36, 0xb2, 0xc9);
     let green = Color32::from_rgb(0x3f, 0xb9, 0x6b);
-    let hex_w = (12.0 * s).max(1.2);
+    let hex_w = (12.0 * s).max(1.25);
     for (i, seg) in hex_pts.windows(2).enumerate() {
         let t = i as f32 / (hex_pts.len() - 2) as f32;
         let col = if t < 0.5 {
@@ -874,14 +874,21 @@ pub fn draw_logo_mark(painter: &egui::Painter, rect: Rect) {
         };
         painter.line_segment([seg[0], seg[1]], Stroke::new(hex_w, col));
     }
+    for (pt, col) in [
+        (p(34.0, 132.4), blue),
+        (p(222.0, 132.4), cyan),
+        (p(81.0, 213.8), cyan),
+        (p(175.0, 213.8), green),
+    ] {
+        painter.circle(pt, (7.0 * s).max(1.0), bg, Stroke::new((4.5 * s).max(0.8), col));
+    }
 
-    let liquid = vec![
-        p(98.0, 133.0),
-        p(158.0, 133.0),
-        p(175.0, 168.0),
-        p(81.0, 168.0),
-    ];
-    painter.add(egui::Shape::convex_polygon(liquid, cyan, Stroke::NONE));
+    let liquid_l = vec![p(98.0, 131.0), p(128.0, 134.0), p(128.0, 169.0), p(81.0, 169.0)];
+    let liquid_r = vec![p(128.0, 134.0), p(158.0, 133.0), p(175.0, 169.0), p(128.0, 169.0)];
+    painter.add(egui::Shape::convex_polygon(liquid_l, blend(blue, cyan, 0.35), Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(liquid_r, blend(cyan, green, 0.55), Stroke::NONE));
+    painter.circle_filled(p(122.0, 117.0), (5.0 * s).max(0.8), Color32::from_rgb(0x5f, 0xd1, 0xf6));
+    painter.circle_filled(p(134.0, 100.0), (3.8 * s).max(0.6), green);
 
     let flask = vec![
         p(114.5, 45.0),

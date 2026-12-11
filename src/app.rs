@@ -841,7 +841,7 @@ impl ChimSimApp {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 ui.horizontal_centered(|ui| {
                     let (emblem_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
                     draw_logo_mark(ui.painter(), emblem_rect);
 
                     ui.label(

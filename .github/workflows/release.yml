@@ -119,6 +119,7 @@ jobs:
           mkdir -p stage release-out
           install -Dm755 "target/${TARGET}/release/chimsim" stage/chimsim
           install -Dm644 assets/icon.png stage/chimsim.png
+          install -Dm644 logo.svg stage/chimsim.svg
           install -Dm644 LICENSE stage/LICENSE
           install -Dm644 README.md stage/README.md
           cat <<'EOF' > stage/chimsim.desktop
@@ -147,6 +148,7 @@ jobs:
           install -Dm755 stage/chimsim "${PKG_DIR}/chimsim"
           install -Dm644 stage/chimsim.desktop "${PKG_DIR}/chimsim.desktop"
           install -Dm644 stage/chimsim.png "${PKG_DIR}/chimsim.png"
+          install -Dm644 stage/chimsim.svg "${PKG_DIR}/chimsim.svg"
           install -Dm644 stage/LICENSE "${PKG_DIR}/LICENSE"
           install -Dm644 stage/README.md "${PKG_DIR}/README.md"
           cat <<'EOF' > "${PKG_DIR}/install.sh"
@@ -162,6 +164,7 @@ jobs:
 
           install -Dm755 "${SCRIPT_DIR}/chimsim" "${BIN_DIR}/chimsim"
           install -Dm644 "${SCRIPT_DIR}/chimsim.png" "${ICON_DIR}/chimsim.png"
+          install -Dm644 "${SCRIPT_DIR}/chimsim.svg" "${DATA_DIR}/icons/hicolor/scalable/apps/chimsim.svg"
           install -Dm644 "${SCRIPT_DIR}/LICENSE" "${LIC_DIR}/LICENSE"
           mkdir -p "${APP_DIR}"
           sed "s|^Exec=chimsim$|Exec=${BIN_DIR}/chimsim|" "${SCRIPT_DIR}/chimsim.desktop" > "${APP_DIR}/chimsim.desktop"
@@ -194,6 +197,7 @@ jobs:
           install -Dm755 stage/chimsim pkg-deb/usr/bin/chimsim
           install -Dm644 stage/chimsim.desktop pkg-deb/usr/share/applications/chimsim.desktop
           install -Dm644 stage/chimsim.png pkg-deb/usr/share/icons/hicolor/256x256/apps/chimsim.png
+          install -Dm644 stage/chimsim.svg pkg-deb/usr/share/icons/hicolor/scalable/apps/chimsim.svg
           install -Dm644 stage/LICENSE pkg-deb/usr/share/licenses/chimsim/LICENSE
           INSTALLED_SIZE="$(du -sk pkg-deb/usr | awk '{print $1}')"
           mkdir -p pkg-deb/DEBIAN
@@ -228,7 +232,7 @@ jobs:
           RPM_VERSION="${VERSION//-/\~}"
           rm -rf "${TOPDIR}"
           mkdir -p "${TOPDIR}"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
-          cp stage/chimsim stage/chimsim.desktop stage/chimsim.png stage/LICENSE "${TOPDIR}/SOURCES/"
+          cp stage/chimsim stage/chimsim.desktop stage/chimsim.png stage/chimsim.svg stage/LICENSE "${TOPDIR}/SOURCES/"
           cat <<EOF > "${TOPDIR}/SPECS/chimsim.spec"
           %global debug_package %{nil}
           %global _build_id_links none
@@ -257,12 +261,14 @@ jobs:
           install -Dm755 "%{_sourcedir}/chimsim" "%{buildroot}/usr/bin/chimsim"
           install -Dm644 "%{_sourcedir}/chimsim.desktop" "%{buildroot}/usr/share/applications/chimsim.desktop"
           install -Dm644 "%{_sourcedir}/chimsim.png" "%{buildroot}/usr/share/icons/hicolor/256x256/apps/chimsim.png"
+          install -Dm644 "%{_sourcedir}/chimsim.svg" "%{buildroot}/usr/share/icons/hicolor/scalable/apps/chimsim.svg"
           install -Dm644 "%{_sourcedir}/LICENSE" "%{buildroot}/usr/share/licenses/chimsim/LICENSE"
 
           %files
           %attr(0755,root,root) /usr/bin/chimsim
           /usr/share/applications/chimsim.desktop
           /usr/share/icons/hicolor/256x256/apps/chimsim.png
+          /usr/share/icons/hicolor/scalable/apps/chimsim.svg
           %license /usr/share/licenses/chimsim/LICENSE
           EOF
           rpmbuild --define "_topdir ${TOPDIR}" -bb --target "${RPM_ARCH}" \
@@ -281,6 +287,7 @@ jobs:
           install -Dm755 stage/chimsim pkg-arch/usr/bin/chimsim
           install -Dm644 stage/chimsim.desktop pkg-arch/usr/share/applications/chimsim.desktop
           install -Dm644 stage/chimsim.png pkg-arch/usr/share/icons/hicolor/256x256/apps/chimsim.png
+          install -Dm644 stage/chimsim.svg pkg-arch/usr/share/icons/hicolor/scalable/apps/chimsim.svg
           install -Dm644 stage/LICENSE pkg-arch/usr/share/licenses/chimsim/LICENSE
           PKG_SIZE="$(du -sb pkg-arch/usr | awk '{print $1}')"
           BUILD_DATE="$(date -u +%s)"
@@ -325,6 +332,7 @@ jobs:
           install -Dm755 stage/chimsim ChimSim.AppDir/usr/bin/chimsim
           install -Dm644 stage/chimsim.desktop ChimSim.AppDir/usr/share/applications/chimsim.desktop
           install -Dm644 stage/chimsim.png ChimSim.AppDir/usr/share/icons/hicolor/256x256/apps/chimsim.png
+          install -Dm644 stage/chimsim.svg ChimSim.AppDir/usr/share/icons/hicolor/scalable/apps/chimsim.svg
           install -Dm644 stage/chimsim.desktop ChimSim.AppDir/chimsim.desktop
           install -Dm644 stage/chimsim.png ChimSim.AppDir/chimsim.png
           ln -sf chimsim.png ChimSim.AppDir/.DirIcon
