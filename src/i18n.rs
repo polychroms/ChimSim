@@ -636,7 +636,7 @@ mod tests {
         let map = rxn_ro_map();
         assert_eq!(ro_reactions::ENTRIES.len(), map.len(), "duplicate reaction ID in ro_reactions.rs");
         assert_eq!(map.len(), reactions::REACTIONS.len(), "curated reaction translation count mismatch");
-        for r in reactions::all() {
+        for r in reactions::all().iter().copied().filter(|r| !r.is_community) {
             let (name, cond, obs) = reaction_ro_raw(r.id)
                 .unwrap_or_else(|| panic!("missing Romanian translation for reaction '{}'", r.id));
             assert!(!name.trim().is_empty(), "empty Romanian name for reaction '{}'", r.id);

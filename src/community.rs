@@ -7,8 +7,9 @@ use std::path::Path;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
+use crate::reactions::{self, CommunityReactionInput};
 use crate::substances;
-use crate::types::{AcidBase, Phase, Solubility, Substance, SubstanceCategory};
+use crate::types::{AcidBase, Phase, ReactionCategory, Solubility, Substance, SubstanceCategory};
 
 pub const DEFAULT_NATIVE_SERVER_URL: &str = match option_env!("CHIMSIM_SERVER_URL") {
     Some(v) => v,
@@ -48,10 +49,11 @@ pub enum CommunityStatus {
 
 #[derive(Debug, Clone)]
 pub enum CommunityNotice {
-    Synced { loaded: usize },
+    Synced { loaded: usize, reactions: usize },
     SignedIn { username: String },
     SignedOut,
     Created { id: String, name: String },
+    ReactionCreated { id: String, name: String },
     Error(String),
 }
 
@@ -160,6 +162,90 @@ pub struct CreateSubstancePayload {
     pub author: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateReactionSpecies {
+    pub formula: String,
+    pub phase: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateReactionPayload {
+    pub name: String,
+    pub category: String,
+    pub reactants: Vec<CreateReactionSpecies>,
+    pub products: Vec<CreateReactionSpecies>,
+    pub reversible: bool,
+    pub conditions: String,
+    pub dh_kj_mol: Option<f64>,
+    pub observations: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireReaction {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub reactants: Vec<[String; 2]>,
+    pub products: Vec<[String; 2]>,
+    #[serde(default)]
+    pub reversible: bool,
+    #[serde(default)]
+    pub conditions: String,
+    #[serde(default)]
+    pub dh_kj_mol: Option<f64>,
+    #[serde(default)]
+    pub observations: String,
+    #[serde(default)]
+    pub author: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReactionListResponse {
+    #[serde(default)]
+    items: Vec<WireReaction>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateReactionResponse {
+    #[serde(flatten)]
+    item: WireReaction,
+    #[serde(default)]
+    daily_used: Option<usize>,
+    #[serde(default)]
+    daily_limit: Option<usize>,
+}
+
+impl WireReaction {
+    pub fn into_community_input(self) -> Option<CommunityReactionInput> {
+        if self.id.trim().is_empty()
+            || self.name.trim().is_empty()
+            || self.reactants.is_empty()
+            || self.products.is_empty()
+        {
+            return None;
+        }
+        Some(CommunityReactionInput {
+            id: self.id,
+            name: self.name,
+            category: ReactionCategory::from_wire(&self.category),
+            reactants: self.reactants.into_iter().map(|[f, p]| (f, p)).collect(),
+            products: self.products.into_iter().map(|[f, p]| (f, p)).collect(),
+            reversible: self.reversible,
+            conditions: self.conditions,
+            dh_kj_mol: self.dh_kj_mol.filter(|v| v.is_finite()),
+            observations: self.observations,
+            author: self.author,
+        })
+    }
+}
+
+fn convert_wire_reactions(items: Vec<WireReaction>) -> Vec<CommunityReactionInput> {
+    items
+        .into_iter()
+        .filter_map(WireReaction::into_community_input)
+        .collect()
+}
+
 impl WireSubstance {
     pub fn into_substance(self) -> Option<Substance> {
         if self.id.trim().is_empty() || self.name.trim().is_empty() || self.formula.trim().is_empty() {
@@ -258,6 +344,7 @@ mod imp {
     enum Ev {
         Synced {
             items: Vec<WireSubstance>,
+            reactions: Vec<WireReaction>,
             total: usize,
             user_count: usize,
         },
@@ -269,6 +356,11 @@ mod imp {
             daily_used: Option<usize>,
             daily_limit: Option<usize>,
         },
+        ReactionCreated {
+            item: WireReaction,
+            daily_used: Option<usize>,
+            daily_limit: Option<usize>,
+        },
         Unauthorized(String),
         Error(String),
     }
@@ -276,6 +368,7 @@ mod imp {
     pub struct CommunityManager {
         pub server_url: String,
         cache_path: PathBuf,
+        rxn_cache_path: PathBuf,
         auth_path: PathBuf,
         auth: Option<AuthSession>,
         status: CommunityStatus,
@@ -300,16 +393,21 @@ mod imp {
                 .unwrap_or_else(|| DEFAULT_NATIVE_SERVER_URL.to_owned());
             let dir = resolve_cache_dir();
             let cache_path = dir.join("community_substances.json");
+            let rxn_cache_path = dir.join("community_reactions.json");
             let auth_path = dir.join("community_auth.json");
             if let Some(cached) = load_cache_file(&cache_path) {
                 let converted = convert_wire_batch(cached);
                 substances::replace_community(converted);
+            }
+            if let Some(cached_rxns) = load_json_file::<Vec<WireReaction>>(&rxn_cache_path) {
+                reactions::replace_community(convert_wire_reactions(cached_rxns));
             }
             let auth = load_auth_file(&auth_path);
             let (tx, rx) = mpsc::channel();
             Self {
                 server_url,
                 cache_path,
+                rxn_cache_path,
                 auth_path,
                 auth,
                 status: CommunityStatus::Idle,
@@ -358,9 +456,11 @@ mod imp {
                     return;
                 }
             };
+            let rxn_url = endpoint_url(&self.server_url, "/api/reactions?limit=5000").ok();
             self.status = CommunityStatus::Syncing;
             let tx = self.tx.clone();
             let cache_path = self.cache_path.clone();
+            let rxn_cache_path = self.rxn_cache_path.clone();
             let repaint = ctx.clone();
             thread::Builder::new()
                 .name("chimsim-db-sync".to_owned())
@@ -368,8 +468,17 @@ mod imp {
                     match fetch_all(&url) {
                         Ok(resp) => {
                             let _ = save_cache_file(&cache_path, &resp.items);
+                            let rxn_items = rxn_url
+                                .as_deref()
+                                .and_then(|u| fetch_reactions(u).ok())
+                                .map(|r| {
+                                    let _ = save_json_file(&rxn_cache_path, &r.items);
+                                    r.items
+                                })
+                                .unwrap_or_default();
                             let _ = tx.send(Ev::Synced {
                                 items: resp.items,
+                                reactions: rxn_items,
                                 total: resp.total,
                                 user_count: resp.user_count,
                             });
@@ -535,9 +644,59 @@ mod imp {
                 .ok();
         }
 
+        pub fn create_reaction(&mut self, payload: CreateReactionPayload, ctx: &egui::Context) {
+            if self.is_busy() {
+                return;
+            }
+            let Some(token) = self.auth.as_ref().map(|a| a.token.clone()) else {
+                let msg = "Sign in required to publish custom reactions.".to_owned();
+                self.status = CommunityStatus::Error(msg.clone());
+                self.notice_queue.push(CommunityNotice::Error(msg));
+                return;
+            };
+            let url = match endpoint_url(&self.server_url, "/api/reactions") {
+                Ok(u) => u,
+                Err(msg) => {
+                    self.status = CommunityStatus::Error(msg.clone());
+                    self.notice_queue.push(CommunityNotice::Error(msg));
+                    return;
+                }
+            };
+            self.status = CommunityStatus::Publishing;
+            let tx = self.tx.clone();
+            let rxn_cache_path = self.rxn_cache_path.clone();
+            let auth_path = self.auth_path.clone();
+            let repaint = ctx.clone();
+            thread::Builder::new()
+                .name("chimsim-db-post-rxn".to_owned())
+                .spawn(move || {
+                    match post_reaction(&url, &payload, &token) {
+                        Ok(resp) => {
+                            let _ = append_rxn_cache(&rxn_cache_path, &resp.item);
+                            let _ = tx.send(Ev::ReactionCreated {
+                                item: resp.item,
+                                daily_used: resp.daily_used,
+                                daily_limit: resp.daily_limit,
+                            });
+                        }
+                        Err(PostErr::Unauthorized(msg)) => {
+                            let _ = fs::remove_file(&auth_path);
+                            let _ = tx.send(Ev::Unauthorized(msg));
+                        }
+                        Err(PostErr::Other(err)) => {
+                            let _ = tx.send(Ev::Error(err));
+                        }
+                    }
+                    repaint.request_repaint();
+                })
+                .ok();
+        }
+
         pub fn clear_local(&mut self) {
             substances::clear_community();
+            reactions::clear_community();
             let _ = fs::remove_file(&self.cache_path);
+            let _ = fs::remove_file(&self.rxn_cache_path);
             self.server_total = None;
             self.server_user_count = None;
             if !self.is_busy() {
@@ -551,15 +710,21 @@ mod imp {
                     Ok(ev) => match ev {
                         Ev::Synced {
                             items,
+                            reactions: rxn_items,
                             total,
                             user_count,
                         } => {
                             let converted = convert_wire_batch(items);
                             let loaded = substances::replace_community(converted);
+                            let rxn_loaded =
+                                reactions::replace_community(convert_wire_reactions(rxn_items));
                             self.server_total = Some(total);
                             self.server_user_count = Some(user_count);
                             self.status = CommunityStatus::Idle;
-                            self.notice_queue.push(CommunityNotice::Synced { loaded });
+                            self.notice_queue.push(CommunityNotice::Synced {
+                                loaded,
+                                reactions: rxn_loaded,
+                            });
                         }
                         Ev::Authed(session) => {
                             let username = session.username.clone();
@@ -598,6 +763,27 @@ mod imp {
                             }
                             self.status = CommunityStatus::Idle;
                             self.notice_queue.push(CommunityNotice::Created { id, name });
+                        }
+                        Ev::ReactionCreated {
+                            item,
+                            daily_used,
+                            daily_limit,
+                        } => {
+                            let id = item.id.clone();
+                            let name = item.name.clone();
+                            if let Some(inp) = item.into_community_input() {
+                                reactions::upsert_community(inp);
+                            }
+                            if let Some(auth) = self.auth.as_mut() {
+                                auth.daily_used = daily_used.unwrap_or(auth.daily_used + 1);
+                                if let Some(lim) = daily_limit {
+                                    auth.daily_limit = lim;
+                                }
+                                let _ = save_auth_file(&self.auth_path, auth);
+                            }
+                            self.status = CommunityStatus::Idle;
+                            self.notice_queue
+                                .push(CommunityNotice::ReactionCreated { id, name });
                         }
                         Ev::Unauthorized(msg) => {
                             self.auth = None;
@@ -655,6 +841,50 @@ mod imp {
             return Err(extract_api_error(&text, status));
         }
         serde_json::from_str(&text).map_err(|e| format!("Invalid substance JSON from server: {e}"))
+    }
+
+    fn fetch_reactions(url: &str) -> Result<ReactionListResponse, String> {
+        let mut resp = http_agent()
+            .get(url)
+            .call()
+            .map_err(|e| format!("Failed fetching reactions: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("Failed reading reactions response: {e}"))?;
+        if status >= 400 {
+            return Err(extract_api_error(&text, status));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("Invalid reaction JSON: {e}"))
+    }
+
+    fn post_reaction(
+        url: &str,
+        payload: &CreateReactionPayload,
+        token: &str,
+    ) -> Result<CreateReactionResponse, PostErr> {
+        let body = serde_json::to_string(payload)
+            .map_err(|e| PostErr::Other(format!("Failed encoding reaction JSON: {e}")))?;
+        let mut resp = http_agent()
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Authorization", &format!("Bearer {token}"))
+            .send(body)
+            .map_err(|e| PostErr::Other(format!("Failed submitting reaction to server: {e}")))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| PostErr::Other(format!("Failed reading server response: {e}")))?;
+        if status == 401 {
+            return Err(PostErr::Unauthorized(extract_api_error(&text, status)));
+        }
+        if status >= 400 {
+            return Err(PostErr::Other(extract_api_error(&text, status)));
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| PostErr::Other(format!("Invalid created reaction JSON: {e}")))
     }
 
     fn post_auth(url: &str, username: &str, password: &str) -> Result<AuthSession, String> {
@@ -755,12 +985,12 @@ mod imp {
         }
     }
 
-    fn load_cache_file(path: &Path) -> Option<Vec<WireSubstance>> {
+    fn load_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
         let data = fs::read_to_string(path).ok()?;
         serde_json::from_str(&data).ok()
     }
 
-    fn save_cache_file(path: &Path, items: &[WireSubstance]) -> Result<(), String> {
+    fn save_json_file<T: Serialize + ?Sized>(path: &Path, items: &T) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -773,11 +1003,26 @@ mod imp {
         fs::rename(&tmp, path).map_err(|e| e.to_string())
     }
 
+    fn load_cache_file(path: &Path) -> Option<Vec<WireSubstance>> {
+        load_json_file(path)
+    }
+
+    fn save_cache_file(path: &Path, items: &[WireSubstance]) -> Result<(), String> {
+        save_json_file(path, items)
+    }
+
     fn append_cache_file(path: &Path, item: &WireSubstance) -> Result<(), String> {
         let mut items = load_cache_file(path).unwrap_or_default();
         items.retain(|existing| existing.id != item.id);
         items.insert(0, item.clone());
         save_cache_file(path, &items)
+    }
+
+    fn append_rxn_cache(path: &Path, item: &WireReaction) -> Result<(), String> {
+        let mut items = load_json_file::<Vec<WireReaction>>(path).unwrap_or_default();
+        items.retain(|existing| existing.id != item.id);
+        items.insert(0, item.clone());
+        save_json_file(path, &items)
     }
 
     fn load_auth_file(path: &Path) -> Option<AuthSession> {
@@ -915,22 +1160,32 @@ mod imp {
                     return;
                 }
             };
+            let rxn_url = endpoint_url(&self.server_url, "/api/reactions?limit=5000").ok();
             self.shared.borrow_mut().status = CommunityStatus::Syncing;
             self.status_snap = CommunityStatus::Syncing;
             let shared = Rc::clone(&self.shared);
             let repaint = ctx.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 let res = fetch_catalog_wasm(&url).await;
+                let rxn_items = match rxn_url {
+                    Some(ref u) => fetch_reactions_wasm(u).await.map(|r| r.items).unwrap_or_default(),
+                    None => Vec::new(),
+                };
                 {
                     let mut st = shared.borrow_mut();
                     match res {
                         Ok(resp) => {
                             let converted = convert_wire_batch(resp.items);
                             let loaded = substances::replace_community(converted);
+                            let rxn_loaded =
+                                reactions::replace_community(convert_wire_reactions(rxn_items));
                             st.server_total = Some(resp.total);
                             st.server_user_count = Some(resp.user_count);
                             st.status = CommunityStatus::Idle;
-                            st.notices.push(CommunityNotice::Synced { loaded });
+                            st.notices.push(CommunityNotice::Synced {
+                                loaded,
+                                reactions: rxn_loaded,
+                            });
                         }
                         Err(err) => {
                             st.status = CommunityStatus::Error(err.clone());
@@ -1106,6 +1361,64 @@ mod imp {
             });
         }
 
+        pub fn create_reaction(&mut self, payload: CreateReactionPayload, ctx: &egui::Context) {
+            if self.is_busy() {
+                return;
+            }
+            let Some(token) = self.shared.borrow().auth.as_ref().map(|a| a.token.clone()) else {
+                let msg = "Sign in required to publish custom reactions.".to_owned();
+                self.shared.borrow_mut().status = CommunityStatus::Error(msg.clone());
+                self.shared.borrow_mut().notices.push(CommunityNotice::Error(msg));
+                return;
+            };
+            let url = match endpoint_url(&self.server_url, "/api/reactions") {
+                Ok(u) => u,
+                Err(e) => {
+                    self.shared.borrow_mut().status = CommunityStatus::Error(e.clone());
+                    self.shared.borrow_mut().notices.push(CommunityNotice::Error(e));
+                    return;
+                }
+            };
+            self.shared.borrow_mut().status = CommunityStatus::Publishing;
+            self.status_snap = CommunityStatus::Publishing;
+            let shared = Rc::clone(&self.shared);
+            let repaint = ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let res = post_reaction_wasm(&url, &payload, &token).await;
+                {
+                    let mut st = shared.borrow_mut();
+                    match res {
+                        Ok(resp) => {
+                            let id = resp.item.id.clone();
+                            let name = resp.item.name.clone();
+                            if let Some(inp) = resp.item.into_community_input() {
+                                reactions::upsert_community(inp);
+                            }
+                            if let Some(auth) = st.auth.as_mut() {
+                                auth.daily_used = resp.daily_used.unwrap_or(auth.daily_used + 1);
+                                if let Some(lim) = resp.daily_limit {
+                                    auth.daily_limit = lim;
+                                }
+                                save_auth_storage(auth);
+                            }
+                            st.status = CommunityStatus::Idle;
+                            st.notices
+                                .push(CommunityNotice::ReactionCreated { id, name });
+                        }
+                        Err((is_unauth, err)) => {
+                            if is_unauth {
+                                clear_auth_storage();
+                                st.auth = None;
+                            }
+                            st.status = CommunityStatus::Error(err.clone());
+                            st.notices.push(CommunityNotice::Error(err));
+                        }
+                    }
+                }
+                repaint.request_repaint();
+            });
+        }
+
         pub fn clear_local(&mut self) {}
 
         pub fn poll(&mut self) -> Vec<CommunityNotice> {
@@ -1157,6 +1470,60 @@ mod imp {
             return Err(extract_api_error(&text, status));
         }
         serde_json::from_str(&text).map_err(|e| format!("Invalid substance JSON: {e}"))
+    }
+
+    async fn fetch_reactions_wasm(url: &str) -> Result<ReactionListResponse, String> {
+        let window = web_sys::window().ok_or_else(|| "No browser window".to_owned())?;
+        let resp_val = JsFuture::from(window.fetch_with_str(url))
+            .await
+            .map_err(js_err)?;
+        let resp: web_sys::Response = resp_val.dyn_into().map_err(js_err)?;
+        let status = resp.status();
+        let text_val = JsFuture::from(resp.text().map_err(js_err)?)
+            .await
+            .map_err(js_err)?;
+        let text = text_val.as_string().unwrap_or_default();
+        if !resp.ok() {
+            return Err(extract_api_error(&text, status));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("Invalid reaction JSON: {e}"))
+    }
+
+    async fn post_reaction_wasm(
+        url: &str,
+        payload: &CreateReactionPayload,
+        token: &str,
+    ) -> Result<CreateReactionResponse, (bool, String)> {
+        let body = serde_json::to_string(payload).map_err(|e| (false, e.to_string()))?;
+        let opts = web_sys::RequestInit::new();
+        opts.set_method("POST");
+        opts.set_mode(web_sys::RequestMode::SameOrigin);
+        opts.set_body(&JsValue::from_str(&body));
+        let headers = web_sys::Headers::new().map_err(|e| (false, js_err(e)))?;
+        headers
+            .set("Content-Type", "application/json")
+            .map_err(|e| (false, js_err(e)))?;
+        headers
+            .set("Authorization", &format!("Bearer {token}"))
+            .map_err(|e| (false, js_err(e)))?;
+        opts.set_headers(&headers);
+
+        let req = web_sys::Request::new_with_str_and_init(url, &opts).map_err(|e| (false, js_err(e)))?;
+        let window = web_sys::window().ok_or_else(|| (false, "No browser window".to_owned()))?;
+        let resp_val = JsFuture::from(window.fetch_with_request(&req))
+            .await
+            .map_err(|e| (false, js_err(e)))?;
+        let resp: web_sys::Response = resp_val.dyn_into().map_err(|e| (false, js_err(e)))?;
+        let status = resp.status();
+        let text_val = JsFuture::from(resp.text().map_err(|e| (false, js_err(e)))?)
+            .await
+            .map_err(|e| (false, js_err(e)))?;
+        let text = text_val.as_string().unwrap_or_default();
+        if !resp.ok() {
+            return Err((status == 401, extract_api_error(&text, status)));
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| (false, format!("Invalid created reaction JSON: {e}")))
     }
 
     async fn post_auth_wasm(
@@ -1350,5 +1717,39 @@ mod tests {
             daily_limit: 50,
         };
         assert_eq!(sess.daily_remaining(), 2);
+    }
+
+    #[test]
+    fn wire_reaction_roundtrip_and_catalog_upsert() {
+        let before = reactions::all().len();
+        let sample = WireReaction {
+            id: "urxn_test_bao2_h2so4".to_owned(),
+            name: "Barium peroxide + Dilute sulfuric acid".to_owned(),
+            category: "DoubleDisplacement".to_owned(),
+            reactants: vec![
+                ["BaO2".to_owned(), "s".to_owned()],
+                ["H2SO4".to_owned(), "aq".to_owned()],
+            ],
+            products: vec![
+                ["BaSO4".to_owned(), "s".to_owned()],
+                ["H2O2".to_owned(), "aq".to_owned()],
+            ],
+            reversible: false,
+            conditions: "0 °C, dilute aqueous".to_owned(),
+            dh_kj_mol: Some(-95.0),
+            observations: "White BaSO4 precipitates leaving H2O2 solution.".to_owned(),
+            author: "chem".to_owned(),
+        };
+        let inp = sample.into_community_input().expect("valid wire reaction");
+        reactions::upsert_community(inp);
+        assert_eq!(reactions::community_count(), 1);
+        assert_eq!(reactions::all().len(), before + 1);
+        let found = reactions::by_id("urxn_test_bao2_h2so4").expect("found by id");
+        assert!(found.is_community);
+        assert_eq!(found.author, "chem");
+
+        reactions::clear_community();
+        assert_eq!(reactions::community_count(), 0);
+        assert!(reactions::by_id("urxn_test_bao2_h2so4").is_none());
     }
 }

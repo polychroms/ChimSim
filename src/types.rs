@@ -420,6 +420,45 @@ impl ReactionCategory {
             Self::Ionic => "Ionic / Half",
         }
     }
+
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::AcidBase => "AcidBase",
+            Self::Precipitation => "Precipitation",
+            Self::SingleDisplacement => "SingleDisplacement",
+            Self::DoubleDisplacement => "DoubleDisplacement",
+            Self::Synthesis => "Synthesis",
+            Self::Decomposition => "Decomposition",
+            Self::Combustion => "Combustion",
+            Self::Redox => "Redox",
+            Self::GasEvolution => "GasEvolution",
+            Self::Thermal => "Thermal",
+            Self::Hydrolysis => "Hydrolysis",
+            Self::Complexation => "Complexation",
+            Self::Organic => "Organic",
+            Self::Ionic => "Ionic",
+        }
+    }
+
+    pub fn from_wire(s: &str) -> Self {
+        match s.trim() {
+            "AcidBase" => Self::AcidBase,
+            "Precipitation" => Self::Precipitation,
+            "SingleDisplacement" => Self::SingleDisplacement,
+            "DoubleDisplacement" => Self::DoubleDisplacement,
+            "Synthesis" => Self::Synthesis,
+            "Decomposition" => Self::Decomposition,
+            "Combustion" => Self::Combustion,
+            "Redox" => Self::Redox,
+            "GasEvolution" => Self::GasEvolution,
+            "Thermal" => Self::Thermal,
+            "Hydrolysis" => Self::Hydrolysis,
+            "Complexation" => Self::Complexation,
+            "Organic" => Self::Organic,
+            "Ionic" => Self::Ionic,
+            _ => Self::AcidBase,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -434,4 +473,6 @@ pub struct ReactionDef {
     /// Optional reference ΔH° (kJ per balanced mol reaction extent) used when ΔHf° is incomplete.
     pub dh_kj_mol: Option<f64>,
     pub observations: &'static str,
+    pub is_community: bool,
+    pub author: &'static str,
 }

@@ -1,4 +1,5 @@
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::rxn_gen::{self, ReactionCatalog, RoTriplet};
 use crate::types::{ReactionCategory, ReactionDef};
@@ -26,6 +27,8 @@ const fn rxn(
         conditions,
         dh_kj_mol,
         observations,
+        is_community: false,
+        author: "",
     }
 }
 
@@ -3720,22 +3723,191 @@ pub const REACTIONS: &[ReactionDef] = &[
 
 static CATALOG: OnceLock<ReactionCatalog> = OnceLock::new();
 
-fn catalog() -> &'static ReactionCatalog {
+fn base_catalog() -> &'static ReactionCatalog {
     CATALOG.get_or_init(rxn_gen::build_catalog)
 }
 
-/// Full reaction preset library (hand-curated `REACTIONS` followed by generated domain catalogs).
-pub fn all() -> &'static [ReactionDef] {
-    &catalog().all
+/// Owned community reaction input loaded from PostgreSQL or local cache.
+#[derive(Debug, Clone)]
+pub struct CommunityReactionInput {
+    pub id: String,
+    pub name: String,
+    pub category: ReactionCategory,
+    pub reactants: Vec<(String, String)>,
+    pub products: Vec<(String, String)>,
+    pub reversible: bool,
+    pub conditions: String,
+    pub dh_kj_mol: Option<f64>,
+    pub observations: String,
+    pub author: String,
+}
+
+struct DynamicCatalog {
+    snapshot: Arc<Vec<&'static ReactionDef>>,
+    by_id: HashMap<&'static str, &'static ReactionDef>,
+    interned_community: HashMap<String, &'static ReactionDef>,
+    community_ids: Vec<String>,
+    builtin_len: usize,
+    version: u64,
+}
+
+static DYNAMIC: OnceLock<RwLock<DynamicCatalog>> = OnceLock::new();
+
+fn dynamic_lock() -> &'static RwLock<DynamicCatalog> {
+    DYNAMIC.get_or_init(|| {
+        let base = base_catalog();
+        let mut list: Vec<&'static ReactionDef> = Vec::with_capacity(base.all.len() + 64);
+        let mut by_id: HashMap<&'static str, &'static ReactionDef> =
+            HashMap::with_capacity(base.all.len() + 64);
+        for def in &base.all {
+            list.push(def);
+            by_id.insert(def.id, def);
+        }
+        let builtin_len = list.len();
+        RwLock::new(DynamicCatalog {
+            snapshot: Arc::new(list),
+            by_id,
+            interned_community: HashMap::new(),
+            community_ids: Vec::new(),
+            builtin_len,
+            version: 1,
+        })
+    })
+}
+
+fn leak_str(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+fn intern_community_def(
+    map: &mut HashMap<String, &'static ReactionDef>,
+    item: CommunityReactionInput,
+) -> Option<&'static ReactionDef> {
+    if item.id.trim().is_empty()
+        || item.name.trim().is_empty()
+        || item.reactants.is_empty()
+        || item.products.is_empty()
+    {
+        return None;
+    }
+    if let Some(&existing) = map.get(&item.id) {
+        return Some(existing);
+    }
+    let reactants: Vec<(&'static str, &'static str)> = item
+        .reactants
+        .into_iter()
+        .map(|(f, p)| (leak_str(f), leak_str(p)))
+        .collect();
+    let products: Vec<(&'static str, &'static str)> = item
+        .products
+        .into_iter()
+        .map(|(f, p)| (leak_str(f), leak_str(p)))
+        .collect();
+    let key = item.id.clone();
+    let def: &'static ReactionDef = Box::leak(Box::new(ReactionDef {
+        id: leak_str(item.id),
+        name: leak_str(item.name),
+        category: item.category,
+        reactants: Box::leak(reactants.into_boxed_slice()),
+        products: Box::leak(products.into_boxed_slice()),
+        reversible: item.reversible,
+        conditions: leak_str(item.conditions),
+        dh_kj_mol: item.dh_kj_mol.filter(|v| v.is_finite()),
+        observations: leak_str(item.observations),
+        is_community: true,
+        author: leak_str(item.author),
+    }));
+    map.insert(key, def);
+    Some(def)
+}
+
+fn rebuild_snapshot(cat: &mut DynamicCatalog) {
+    let base = base_catalog();
+    let mut list: Vec<&'static ReactionDef> =
+        Vec::with_capacity(base.all.len() + cat.community_ids.len());
+    let mut by_id: HashMap<&'static str, &'static ReactionDef> =
+        HashMap::with_capacity(base.all.len() + cat.community_ids.len());
+    for def in &base.all {
+        list.push(def);
+        by_id.insert(def.id, def);
+    }
+    for id in &cat.community_ids {
+        if let Some(&def) = cat.interned_community.get(id) {
+            if !by_id.contains_key(def.id) {
+                list.push(def);
+                by_id.insert(def.id, def);
+            }
+        }
+    }
+    cat.snapshot = Arc::new(list);
+    cat.by_id = by_id;
+    cat.version = cat.version.wrapping_add(1).max(1);
+}
+
+/// Snapshot of the full reaction preset library (built-in + downloaded community reactions).
+pub fn all() -> Arc<Vec<&'static ReactionDef>> {
+    Arc::clone(&dynamic_lock().read().unwrap().snapshot)
+}
+
+pub fn version() -> u64 {
+    dynamic_lock().read().unwrap().version
+}
+
+pub fn builtin_count() -> usize {
+    dynamic_lock().read().unwrap().builtin_len
+}
+
+pub fn community_count() -> usize {
+    let guard = dynamic_lock().read().unwrap();
+    guard.snapshot.len().saturating_sub(guard.builtin_len)
 }
 
 /// Look up any reaction preset definition by its unique identifier.
 pub fn by_id(id: &str) -> Option<&'static ReactionDef> {
-    let cat = catalog();
-    cat.by_id.get(id).map(|&idx| &cat.all[idx])
+    dynamic_lock().read().unwrap().by_id.get(id).copied()
+}
+
+pub fn replace_community(items: Vec<CommunityReactionInput>) -> usize {
+    let mut guard = dynamic_lock().write().unwrap();
+    let base = base_catalog();
+    let mut new_ids = Vec::with_capacity(items.len());
+    for item in items {
+        if base.by_id.contains_key(item.id.as_str()) {
+            continue;
+        }
+        if let Some(def) = intern_community_def(&mut guard.interned_community, item) {
+            if !new_ids.iter().any(|x: &String| x == def.id) {
+                new_ids.push(def.id.to_owned());
+            }
+        }
+    }
+    let loaded = new_ids.len();
+    guard.community_ids = new_ids;
+    rebuild_snapshot(&mut guard);
+    loaded
+}
+
+pub fn upsert_community(item: CommunityReactionInput) {
+    let mut guard = dynamic_lock().write().unwrap();
+    if base_catalog().by_id.contains_key(item.id.as_str()) {
+        return;
+    }
+    if let Some(def) = intern_community_def(&mut guard.interned_community, item) {
+        guard.community_ids.retain(|x| x != def.id);
+        guard.community_ids.insert(0, def.id.to_owned());
+        rebuild_snapshot(&mut guard);
+    }
+}
+
+pub fn clear_community() {
+    let mut guard = dynamic_lock().write().unwrap();
+    if !guard.community_ids.is_empty() {
+        guard.community_ids.clear();
+        rebuild_snapshot(&mut guard);
+    }
 }
 
 /// Look up Romanian translation triplet `(name, conditions, observations)` for a generated preset.
 pub fn generated_ro_raw(id: &str) -> Option<RoTriplet> {
-    catalog().generated_ro.get(id).copied()
+    base_catalog().generated_ro.get(id).copied()
 }

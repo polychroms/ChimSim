@@ -1,10 +1,12 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
-use eframe::egui::text::LayoutJob;
+use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect,
-    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextFormat, Vec2,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Layout,
+    Margin, Pos2, Rect, RichText, ScrollArea, Sense, SidePanel, Stroke, StrokeKind, TextFormat,
+    Vec2,
 };
 
 use crate::elements;
@@ -21,7 +23,8 @@ use crate::types::{Phase, ReactionCategory, ReactionDef};
 use crate::ui_library::LibraryState;
 use crate::ui_ptable::PTableState;
 use crate::ui_style::{
-    badge, draw_logo_mark, draw_mass_bar, formula_job, install_fonts, Palette, PickerAction,
+    badge, blend, draw_logo_mark, draw_mass_bar, filter_chip, formula_job, install_fonts, Palette,
+    PickerAction,
 };
 
 const AI_COMPILED: bool = cfg!(any(target_arch = "wasm32", feature = "ai"));
@@ -120,8 +123,33 @@ impl DilutionField {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RxnSortCol {
+    Equation,
+    Name,
+    Category,
+    Conditions,
+    Dh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RxnSortDir {
+    Asc,
+    Desc,
+}
+
+type RxnFilterKey = (
+    String,
+    Option<ReactionCategory>,
+    bool,
+    Option<(RxnSortCol, RxnSortDir)>,
+    Lang,
+    u64,
+);
+
 struct CachedReaction {
     balanced: OnceLock<Option<BalancedEquation>>,
+    plain_eq: String,
     search_blob: String,
     participant_canon: Vec<String>,
 }
@@ -134,45 +162,69 @@ impl CachedReaction {
     }
 }
 
-static REACTION_CACHE: OnceLock<Vec<CachedReaction>> = OnceLock::new();
+struct ReactionCacheSnap {
+    rxns: Arc<Vec<&'static ReactionDef>>,
+    entries: Vec<CachedReaction>,
+}
 
-fn reaction_cache() -> &'static [CachedReaction] {
-    REACTION_CACHE.get_or_init(|| {
-        reactions::all()
-            .iter()
-            .map(|rxn| {
-                let (ro_name, ro_cond, ro_obs) = i18n::reaction_ro_raw(rxn.id).unwrap_or(("", "", ""));
-                let mut blob = format!(
-                    "{} {} {} {} {} {} {} {} {} {}",
-                    rxn.id,
-                    rxn.name,
-                    rxn.category.label(),
-                    Lang::Ro.reaction_cat(rxn.category),
-                    rxn.conditions,
-                    rxn.observations,
-                    ro_name,
-                    ro_cond,
-                    ro_obs,
-                    rxn.id
-                );
-                let mut participant_canon =
-                    Vec::with_capacity(rxn.reactants.len() + rxn.products.len());
-                for (f, _) in rxn.reactants.iter().chain(rxn.products.iter()) {
-                    let canon = engine::canonical_formula(f);
-                    blob.push(' ');
-                    blob.push_str(f);
-                    blob.push(' ');
-                    blob.push_str(&canon);
-                    participant_canon.push(canon.to_ascii_lowercase());
-                }
-                CachedReaction {
-                    balanced: OnceLock::new(),
-                    search_blob: i18n::fold_diacritics(&blob),
-                    participant_canon,
-                }
-            })
-            .collect()
-    })
+static REACTION_CACHE: OnceLock<RwLock<(u64, Arc<ReactionCacheSnap>)>> = OnceLock::new();
+
+fn build_reaction_cache() -> Arc<ReactionCacheSnap> {
+    let rxns = reactions::all();
+    let entries = rxns
+        .iter()
+        .map(|&rxn| {
+            let (ro_name, ro_cond, ro_obs) = i18n::reaction_ro_raw(rxn.id).unwrap_or(("", "", ""));
+            let plain_eq = format_def_plain(rxn);
+            let mut blob = format!(
+                "{} {} {} {} {} {} {} {} {} {}",
+                rxn.id,
+                rxn.name,
+                rxn.category.label(),
+                Lang::Ro.reaction_cat(rxn.category),
+                rxn.conditions,
+                rxn.observations,
+                ro_name,
+                ro_cond,
+                ro_obs,
+                rxn.author
+            );
+            let mut participant_canon =
+                Vec::with_capacity(rxn.reactants.len() + rxn.products.len());
+            for (f, _) in rxn.reactants.iter().chain(rxn.products.iter()) {
+                let canon = engine::canonical_formula(f);
+                blob.push(' ');
+                blob.push_str(f);
+                blob.push(' ');
+                blob.push_str(&canon);
+                participant_canon.push(canon.to_ascii_lowercase());
+            }
+            CachedReaction {
+                balanced: OnceLock::new(),
+                plain_eq,
+                search_blob: i18n::fold_diacritics(&blob),
+                participant_canon,
+            }
+        })
+        .collect();
+    Arc::new(ReactionCacheSnap { rxns, entries })
+}
+
+fn reaction_cache() -> Arc<ReactionCacheSnap> {
+    let ver = reactions::version();
+    let lock = REACTION_CACHE.get_or_init(|| RwLock::new((ver, build_reaction_cache())));
+    {
+        let guard = lock.read().unwrap();
+        if guard.0 == ver {
+            return Arc::clone(&guard.1);
+        }
+    }
+    let mut guard = lock.write().unwrap();
+    if guard.0 != ver {
+        guard.0 = ver;
+        guard.1 = build_reaction_cache();
+    }
+    Arc::clone(&guard.1)
 }
 
 pub struct ChimSimApp {
@@ -209,8 +261,11 @@ pub struct ChimSimApp {
 
     rxn_search: String,
     rxn_category: Option<ReactionCategory>,
+    rxn_community_only: bool,
+    rxn_sort: Option<(RxnSortCol, RxnSortDir)>,
+    rxn_selected_idx: Option<usize>,
     rxn_filtered: Vec<usize>,
-    rxn_filter_key: (String, Option<ReactionCategory>),
+    rxn_filter_key: RxnFilterKey,
     rxn_filter_ready: bool,
 
     analyzer_formula: String,
@@ -234,12 +289,14 @@ pub struct ChimSimApp {
     community: crate::community::CommunityManager,
     show_community_win: bool,
     show_creator_win: bool,
+    show_rxn_creator_win: bool,
     pending_community_sync: bool,
     pending_auth_refresh: bool,
     server_url_buf: String,
     auth_user_buf: String,
     auth_pass_buf: String,
     draft: SubstanceDraft,
+    rxn_draft: ReactionDraft,
 
     now_secs: f64,
     toast: Option<(String, f64)>,
@@ -325,8 +382,11 @@ impl ChimSimApp {
 
             rxn_search: String::new(),
             rxn_category: None,
+            rxn_community_only: false,
+            rxn_sort: None,
+            rxn_selected_idx: None,
             rxn_filtered: Vec::new(),
-            rxn_filter_key: (String::new(), None),
+            rxn_filter_key: (String::new(), None, false, None, Lang::En, 0),
             rxn_filter_ready: false,
 
             analyzer_formula: "CuSO4.5H2O".to_owned(),
@@ -354,12 +414,14 @@ impl ChimSimApp {
             community,
             show_community_win: false,
             show_creator_win: false,
+            show_rxn_creator_win: false,
             pending_community_sync: false,
             pending_auth_refresh: false,
             server_url_buf,
             auth_user_buf: String::new(),
             auth_pass_buf: String::new(),
             draft: SubstanceDraft::default(),
+            rxn_draft: ReactionDraft::default(),
 
             now_secs: 0.0,
             toast: None,
@@ -1086,7 +1148,7 @@ impl ChimSimApp {
 
                 if ui
                     .add(flat_button(
-                        lang.pick("+ Create Solution / Substance", "+ Creează Soluție / Substanță"),
+                        lang.pick("+ New Substance", "+ Substanță nouă"),
                         pal.ok,
                         pal.panel_alt,
                         pal.ok,
@@ -1094,6 +1156,18 @@ impl ChimSimApp {
                     .clicked()
                 {
                     self.show_creator_win = true;
+                }
+
+                if ui
+                    .add(flat_button(
+                        lang.pick("+ New Reaction", "+ Reacție nouă"),
+                        pal.accent,
+                        pal.panel_alt,
+                        pal.accent,
+                    ))
+                    .clicked()
+                {
+                    self.show_rxn_creator_win = true;
                 }
 
                 if !cfg!(target_arch = "wasm32") && db_count > 0 && !busy {
@@ -1505,6 +1579,251 @@ impl ChimSimApp {
         self.show_creator_win = open;
     }
 
+    fn draw_rxn_creator_window(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let lang = self.lang;
+        let mut open = self.show_rxn_creator_win;
+        let busy = self.community.is_busy();
+
+        egui::Window::new(lang.pick(
+            "Create Custom Reaction Preset (PostgreSQL)",
+            "Creează Preset de Reacție (PostgreSQL)",
+        ))
+        .id(egui::Id::new("community_rxn_creator_window"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(560.0)
+        .show(ctx, |ui| {
+            self.draw_auth_strip(ui, ctx, pal);
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.label(
+                    RichText::new(lang.pick("Examples:", "Exemple:"))
+                        .size(11.3)
+                        .color(pal.muted),
+                );
+                if ui
+                    .add(flat_button(
+                        lang.pick("Acid-Base", "Acid-Bază"),
+                        pal.text,
+                        pal.panel_alt,
+                        pal.border,
+                    ))
+                    .clicked()
+                {
+                    self.rxn_draft.apply_example_acid_base();
+                }
+                if ui
+                    .add(flat_button(
+                        lang.pick("Precipitation", "Precipitare"),
+                        pal.text,
+                        pal.panel_alt,
+                        pal.border,
+                    ))
+                    .clicked()
+                {
+                    self.rxn_draft.apply_example_precip();
+                }
+                if ui
+                    .add(flat_button(
+                        lang.pick("Redox", "Redox"),
+                        pal.text,
+                        pal.panel_alt,
+                        pal.border,
+                    ))
+                    .clicked()
+                {
+                    self.rxn_draft.apply_example_redox();
+                }
+            });
+
+            ui.separator();
+
+            let eq_preview = self.rxn_draft.parse_and_balance();
+
+            egui::Grid::new("rxn_creator_form_grid")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new(lang.pick("Name*", "Nume*")).size(11.5).color(pal.text));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.rxn_draft.name)
+                            .hint_text(lang.pick(
+                                "e.g. Barium peroxide + Dilute sulfuric acid",
+                                "ex. Peroxid de bariu + Acid sulfuric diluat",
+                            ))
+                            .desired_width(360.0),
+                    );
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(lang.pick("Equation*", "Ecuație*"))
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.rxn_draft.equation)
+                                .font(FontId::new(12.0, FontFamily::Monospace))
+                                .hint_text("BaO2(s) + H2SO4(aq) -> BaSO4(s) + H2O2(aq)")
+                                .desired_width(360.0),
+                        );
+                        if !self.rxn_draft.equation.trim().is_empty() {
+                            match &eq_preview {
+                                Ok((_, balanced)) => {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}: {}",
+                                            lang.pick("Balanced", "Echilibrată"),
+                                            balanced.format_plain(true)
+                                        ))
+                                        .size(10.8)
+                                        .color(pal.ok),
+                                    );
+                                }
+                                Err(err) => {
+                                    ui.label(RichText::new(err).size(10.8).color(pal.danger));
+                                }
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(lang.pick("Category", "Categorie"))
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                    egui::ComboBox::from_id_salt("rxn_creator_cat_combo")
+                        .selected_text(lang.reaction_cat(self.rxn_draft.category))
+                        .width(210.0)
+                        .show_ui(ui, |ui| {
+                            for &cat in ReactionCategory::ALL {
+                                ui.selectable_value(
+                                    &mut self.rxn_draft.category,
+                                    cat,
+                                    lang.reaction_cat(cat),
+                                );
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(lang.pick("Conditions / ΔH°", "Condiții / ΔH°"))
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.rxn_draft.conditions)
+                                .hint_text(lang.pick("e.g. 25 °C, aqueous", "ex. 25 °C, apos"))
+                                .desired_width(230.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.rxn_draft.dh_kj_mol)
+                                .hint_text("ΔH° kJ/mol")
+                                .desired_width(120.0),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(lang.pick("Observations", "Observații"))
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.rxn_draft.observations)
+                            .hint_text(lang.pick(
+                                "Color changes, gas evolved, precipitate formed...",
+                                "Schimbări de culoare, gaz degajat, precipitat format...",
+                            ))
+                            .desired_rows(2)
+                            .desired_width(360.0),
+                    );
+                    ui.end_row();
+                });
+
+            ui.add_space(6.0);
+            let validation = self.rxn_draft.build_payload(eq_preview.ok().map(|(p, _)| p));
+            let auth_opt = self.community.auth().cloned();
+            let quota_full = auth_opt
+                .as_ref()
+                .is_some_and(|a| a.daily_used >= a.daily_limit);
+
+            if auth_opt.is_none() {
+                ui.label(
+                    RichText::new(lang.pick(
+                        "Sign in above before saving a reaction to PostgreSQL.",
+                        "Conectează-te mai sus înainte de a salva reacția în PostgreSQL.",
+                    ))
+                    .size(11.0)
+                    .color(pal.warn),
+                );
+            } else if quota_full {
+                if let Some(a) = &auth_opt {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ({}/{}).",
+                            lang.pick(
+                                "24h limit reached for this account",
+                                "Limita pe 24h a fost atinsă pentru acest cont",
+                            ),
+                            a.daily_used,
+                            a.daily_limit
+                        ))
+                        .size(11.0)
+                        .color(pal.danger),
+                    );
+                }
+            } else if let Err(err) = &validation {
+                ui.label(RichText::new(lang.pick(err.0, err.1)).size(11.0).color(pal.warn));
+            }
+            if let crate::community::CommunityStatus::Error(err) = self.community.status() {
+                ui.label(RichText::new(err).size(11.0).color(pal.danger));
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let save_label = if matches!(
+                    self.community.status(),
+                    crate::community::CommunityStatus::Publishing
+                ) {
+                    lang.pick("Saving to PostgreSQL...", "Se salvează în PostgreSQL...")
+                } else {
+                    lang.pick("Save Reaction to PostgreSQL", "Salvează Reacția în PostgreSQL")
+                };
+                if ui
+                    .add_enabled(
+                        !busy && auth_opt.is_some() && !quota_full && validation.is_ok(),
+                        flat_button(save_label, pal.text, pal.accent_soft, pal.accent),
+                    )
+                    .clicked()
+                {
+                    if let Ok(payload) = validation {
+                        self.community.create_reaction(payload, ctx);
+                    }
+                }
+                if ui
+                    .add(flat_button(
+                        lang.pick("Clear form", "Resetează"),
+                        pal.muted,
+                        pal.panel_alt,
+                        pal.border,
+                    ))
+                    .clicked()
+                {
+                    self.rxn_draft = ReactionDraft::default();
+                }
+            });
+        });
+
+        self.show_rxn_creator_win = open;
+    }
+
     fn seed_custom_from_mix(&mut self) {
         if let Some(eq) = &self.balanced {
             self.custom_eq = eq.format_plain(true);
@@ -1566,24 +1885,47 @@ impl ChimSimApp {
         self.set_toast(msg);
     }
 
+    fn toggle_rxn_sort(&mut self, col: RxnSortCol) {
+        self.rxn_sort = match self.rxn_sort {
+            Some((c, RxnSortDir::Asc)) if c == col => Some((col, RxnSortDir::Desc)),
+            Some((c, RxnSortDir::Desc)) if c == col => None,
+            _ => Some((col, RxnSortDir::Asc)),
+        };
+        self.rxn_filter_ready = false;
+    }
+
     fn ensure_rxn_filter(&mut self) {
-        let key = (self.rxn_search.clone(), self.rxn_category);
+        let ver = reactions::version();
+        if self.rxn_community_only && reactions::community_count() == 0 {
+            self.rxn_community_only = false;
+        }
+        let key: RxnFilterKey = (
+            self.rxn_search.clone(),
+            self.rxn_category,
+            self.rxn_community_only,
+            self.rxn_sort,
+            self.lang,
+            ver,
+        );
         if self.rxn_filter_ready && self.rxn_filter_key == key {
             return;
         }
-        let cache = reaction_cache();
+        let snap = reaction_cache();
         let trimmed = i18n::fold_diacritics(self.rxn_search.trim());
         let tokens: Vec<&str> = trimmed.split_whitespace().collect();
         let mut exact_hits = Vec::new();
         let mut other_hits = Vec::new();
 
-        for (idx, rxn) in reactions::all().iter().enumerate() {
+        for (idx, &rxn) in snap.rxns.iter().enumerate() {
+            if self.rxn_community_only && !rxn.is_community {
+                continue;
+            }
             if let Some(cat) = self.rxn_category {
                 if rxn.category != cat {
                     continue;
                 }
             }
-            let entry = &cache[idx];
+            let entry = &snap.entries[idx];
             if tokens.iter().all(|tok| entry.search_blob.contains(tok)) {
                 if tokens.len() == 1 && entry.participant_canon.iter().any(|p| p == tokens[0]) {
                     exact_hits.push(idx);
@@ -1593,6 +1935,9 @@ impl ChimSimApp {
             }
         }
         exact_hits.extend(other_hits);
+        if let Some((col, dir)) = self.rxn_sort {
+            sort_rxn_indices(&mut exact_hits, &snap, col, dir, self.lang);
+        }
         self.rxn_filtered = exact_hits;
         self.rxn_filter_key = key;
         self.rxn_filter_ready = true;
@@ -1871,6 +2216,7 @@ impl ChimSimApp {
                 let mut do_sync = false;
                 let mut toggle_community = false;
                 let mut toggle_creator = false;
+                let mut toggle_rxn_creator = false;
                 ui.horizontal_centered(|ui| {
                     let lang = self.lang;
                     let builtin = substances::builtin_count();
@@ -2008,14 +2354,34 @@ impl ChimSimApp {
 
                     if ui
                         .add(flat_button(
-                            lang.pick("+ New Solution / Substance", "+ Soluție / Substanță"),
+                            lang.pick("+ Substance", "+ Substanță"),
                             if self.show_creator_win { pal.accent } else { pal.text },
                             if self.show_creator_win { pal.accent_soft } else { pal.panel_alt },
                             if self.show_creator_win { pal.accent } else { pal.border },
                         ))
+                        .on_hover_text(lang.pick(
+                            "Create custom solution or substance (PostgreSQL)",
+                            "Creează soluție sau substanță nouă (PostgreSQL)",
+                        ))
                         .clicked()
                     {
                         toggle_creator = true;
+                    }
+
+                    if ui
+                        .add(flat_button(
+                            lang.pick("+ Reaction", "+ Reacție"),
+                            if self.show_rxn_creator_win { pal.accent } else { pal.text },
+                            if self.show_rxn_creator_win { pal.accent_soft } else { pal.panel_alt },
+                            if self.show_rxn_creator_win { pal.accent } else { pal.border },
+                        ))
+                        .on_hover_text(lang.pick(
+                            "Create custom reaction preset (PostgreSQL)",
+                            "Creează preset de reacție nou (PostgreSQL)",
+                        ))
+                        .clicked()
+                    {
+                        toggle_rxn_creator = true;
                     }
 
                     if let Some((msg, _)) = &self.toast {
@@ -2036,6 +2402,12 @@ impl ChimSimApp {
                 if toggle_creator {
                     self.show_creator_win = !self.show_creator_win;
                     if self.show_creator_win {
+                        self.community.refresh_auth(ctx);
+                    }
+                }
+                if toggle_rxn_creator {
+                    self.show_rxn_creator_win = !self.show_rxn_creator_win;
+                    if self.show_rxn_creator_win {
                         self.community.refresh_auth(ctx);
                     }
                 }
@@ -3826,191 +4198,673 @@ impl ChimSimApp {
         });
     }
 
-    fn draw_reactions_tab(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+    fn draw_reactions_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
         let lang = self.lang;
         self.ensure_rxn_filter();
-        let total = reactions::all().len();
+        let snap = reaction_cache();
+        let total = snap.rxns.len();
         let matched = self.rxn_filtered.len();
         let mut to_load: Option<&'static ReactionDef> = None;
 
-        ui.spacing_mut().item_spacing.y = 6.0;
+        if self.rxn_selected_idx.is_none_or(|i| i >= total) && !self.rxn_filtered.is_empty() {
+            self.rxn_selected_idx = Some(self.rxn_filtered[0]);
+        }
 
-        card_frame(pal, Margin::symmetric(10, 8)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 6.0;
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{}  ({matched} / {total})",
-                        lang.pick("Curated Reactions", "Reacții chimice")
+        // Top compact filter bar (mirrors Library layout)
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut self.rxn_search)
+                    .hint_text(lang.pick(
+                        "Search name, formula, condition, observation...",
+                        "Caută nume, formulă, condiție, observație...",
                     ))
-                    .size(13.5)
-                    .strong()
-                    .color(pal.text),
-                );
-                let search = ui.add(
-                    egui::TextEdit::singleline(&mut self.rxn_search)
-                        .hint_text(lang.pick(
-                            "Search name, formula, condition, observation...",
-                            "Caută nume, formulă, condiție, observație...",
-                        ))
-                        .desired_width(340.0)
-                        .margin(Margin::symmetric(7, 4)),
-                );
-                if search.changed() {
-                    self.rxn_filter_ready = false;
-                }
-                if !self.rxn_search.is_empty()
-                    && ui
-                        .add(flat_button(lang.pick("Clear", "Golește"), pal.muted, pal.panel_alt, pal.border))
-                        .clicked()
+                    .desired_width(280.0),
+            );
+            if search.changed() {
+                self.rxn_filter_ready = false;
+            }
+            if !self.rxn_search.is_empty()
+                && ui
+                    .small_button("×")
+                    .on_hover_text(lang.pick("Clear search", "Șterge căutarea"))
+                    .clicked()
+            {
+                self.rxn_search.clear();
+                self.rxn_filter_ready = false;
+            }
+
+            let comm_n = reactions::community_count();
+            if comm_n > 0 {
+                let chip_lbl = format!("DB ({comm_n})");
+                if filter_chip(ui, &chip_lbl, Some(pal.ok), self.rxn_community_only, pal).clicked()
                 {
+                    self.rxn_community_only = !self.rxn_community_only;
+                    self.rxn_filter_ready = false;
+                }
+            }
+
+            if self.rxn_category.is_some()
+                || self.rxn_community_only
+                || self.rxn_sort.is_some()
+                || !self.rxn_search.is_empty()
+            {
+                if ui.small_button(lang.pick("Reset", "Resetează")).clicked() {
                     self.rxn_search.clear();
-                    self.rxn_filter_ready = false;
-                }
-            });
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                let all_active = self.rxn_category.is_none();
-                let all_btn = egui::Button::new(
-                    RichText::new(lang.pick("All", "Toate"))
-                        .size(11.0)
-                        .color(if all_active { Color32::WHITE } else { pal.text }),
-                )
-                .fill(if all_active {
-                    pal.accent
-                } else {
-                    pal.panel_alt
-                })
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if all_active { pal.accent } else { pal.border },
-                ))
-                .corner_radius(CornerRadius::same(2))
-                .min_size(Vec2::new(0.0, 21.0));
-                if ui.add(all_btn).clicked() {
                     self.rxn_category = None;
+                    self.rxn_community_only = false;
+                    self.rxn_sort = None;
                     self.rxn_filter_ready = false;
                 }
+            }
 
-                for &cat in ReactionCategory::ALL {
-                    let active = self.rxn_category == Some(cat);
-                    let fg = reaction_category_color(cat, pal);
-                    let pill = egui::Button::new(
-                        RichText::new(lang.reaction_cat(cat))
-                            .size(11.0)
-                            .color(if active { Color32::WHITE } else { pal.text }),
-                    )
-                    .fill(if active { fg } else { pal.panel_alt })
-                    .stroke(Stroke::new(1.0_f32, if active { fg } else { pal.border }))
-                    .corner_radius(CornerRadius::same(2))
-                    .min_size(Vec2::new(0.0, 21.0));
-                    if ui.add(pill).clicked() {
-                        self.rxn_category = if active { None } else { Some(cat) };
-                        self.rxn_filter_ready = false;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if ui
+                    .small_button(lang.pick("+ New Reaction", "+ Reacție nouă"))
+                    .on_hover_text(lang.pick(
+                        "Create custom reaction preset (saved in PostgreSQL)",
+                        "Creează preset de reacție nou (salvat în PostgreSQL)",
+                    ))
+                    .clicked()
+                {
+                    self.show_rxn_creator_win = true;
+                    self.community.refresh_auth(ctx);
+                }
+                if !cfg!(target_arch = "wasm32") {
+                    if ui
+                        .small_button(lang.pick("Sync DB", "Sincr. DB"))
+                        .clicked()
+                    {
+                        self.community.sync_catalog(ctx);
                     }
                 }
+                ui.label(
+                    RichText::new(format!(
+                        "{matched} / {total} {}",
+                        lang.pick("reactions", "reacții")
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(pal.muted),
+                );
             });
         });
 
-        self.ensure_rxn_filter();
-        let cache = reaction_cache();
-        let row_h = 68.0;
+        ui.add_space(4.0);
 
-        ScrollArea::vertical()
-            .id_salt("reactions_browser_scroll")
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, self.rxn_filtered.len(), |ui, range| {
-                ui.spacing_mut().item_spacing.y = 5.0;
-                for pos in range {
-                    let rxn_idx = self.rxn_filtered[pos];
-                    let rxn = &reactions::all()[rxn_idx];
-                    let cached = &cache[rxn_idx];
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            if filter_chip(
+                ui,
+                lang.pick("All", "Toate"),
+                None,
+                self.rxn_category.is_none(),
+                pal,
+            )
+            .clicked()
+            {
+                self.rxn_category = None;
+                self.rxn_filter_ready = false;
+            }
+            for &cat in ReactionCategory::ALL {
+                let active = self.rxn_category == Some(cat);
+                let fg = reaction_category_color(cat, pal);
+                if filter_chip(ui, lang.reaction_cat(cat), Some(fg), active, pal).clicked() {
+                    self.rxn_category = if active { None } else { Some(cat) };
+                    self.rxn_filter_ready = false;
+                }
+            }
+        });
+
+        ui.add_space(5.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        self.ensure_rxn_filter();
+        let snap = reaction_cache();
+        let matched = self.rxn_filtered.len();
+
+        // Right detail inspector panel (matching Library detail panel)
+        SidePanel::right("rxn_detail_panel")
+            .resizable(true)
+            .default_width(300.0)
+            .width_range(240.0..=400.0)
+            .frame(Frame {
+                fill: pal.panel,
+                stroke: Stroke::new(1.0_f32, pal.border),
+                corner_radius: CornerRadius::same(3),
+                inner_margin: Margin::same(10),
+                ..Default::default()
+            })
+            .show_inside(ui, |ui| {
+                if let Some(sel_idx) = self.rxn_selected_idx.filter(|&i| i < snap.rxns.len()) {
+                    let rxn = snap.rxns[sel_idx];
+                    let cached = &snap.entries[sel_idx];
                     let cat_fg = reaction_category_color(rxn.category, pal);
 
-                    let row_frame = Frame {
-                        fill: pal.panel,
-                        stroke: Stroke::new(1.0_f32, pal.border),
-                        corner_radius: CornerRadius::same(3),
-                        inner_margin: Margin::symmetric(10, 6),
-                        ..Default::default()
-                    };
-
-                    row_frame.show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.set_height(row_h - 19.0);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-
-                        ui.horizontal(|ui| {
-                            badge(
-                                ui,
-                                lang.reaction_cat(rxn.category),
-                                cat_fg,
-                                soft_tint(cat_fg, pal.panel, 0.16),
+                    ScrollArea::vertical()
+                        .id_salt("rxn_detail_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let (bar, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width().max(40.0), 3.0),
+                                Sense::hover(),
                             );
-                            ui.label(RichText::new(lang.reaction_name(rxn)).size(12.4).strong().color(pal.text));
-                            let r_cond = lang.reaction_conditions(rxn);
-                            if !r_cond.is_empty() {
-                                badge(ui, r_cond, pal.muted, pal.panel_alt);
-                            }
+                            ui.painter().rect_filled(bar, CornerRadius::same(1), cat_fg);
+                            ui.add_space(6.0);
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let load_btn = egui::Button::new(
-                                    RichText::new(lang.pick("Load", "Încarcă"))
-                                        .size(11.4)
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(pal.accent)
-                                .stroke(Stroke::new(1.0_f32, pal.accent))
-                                .corner_radius(CornerRadius::same(3))
-                                .min_size(Vec2::new(52.0, 21.0));
-                                if ui.add(load_btn).clicked() {
-                                    to_load = Some(rxn);
+                            ui.label(
+                                RichText::new(lang.reaction_name(rxn))
+                                    .strong()
+                                    .size(14.0)
+                                    .color(pal.text),
+                            );
+                            ui.add_space(4.0);
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                badge(
+                                    ui,
+                                    lang.reaction_cat(rxn.category),
+                                    cat_fg,
+                                    soft_tint(cat_fg, pal.panel, 0.16),
+                                );
+                                if rxn.reversible {
+                                    badge(
+                                        ui,
+                                        lang.pick("Reversible", "Reversibilă"),
+                                        pal.muted,
+                                        pal.panel_alt,
+                                    );
+                                }
+                                if rxn.is_community {
+                                    let lbl = if rxn.author.is_empty() {
+                                        "DB".to_owned()
+                                    } else {
+                                        format!("DB · @{}", rxn.author)
+                                    };
+                                    badge(
+                                        ui,
+                                        &lbl,
+                                        pal.ok,
+                                        soft_tint(pal.ok, pal.panel, 0.16),
+                                    );
                                 }
                                 if let Some(dh) = rxn.dh_kj_mol {
-                                    ui.label(
-                                        RichText::new(format!("ΔH° {dh:+.1} kJ/mol"))
-                                            .size(11.0)
-                                            .family(FontFamily::Monospace)
-                                            .color(thermo_color(dh, pal)),
+                                    let c = thermo_color(dh, pal);
+                                    badge(
+                                        ui,
+                                        &format!("ΔH° {dh:+.1} kJ/mol"),
+                                        c,
+                                        soft_tint(c, pal.panel, 0.16),
                                     );
                                 }
                             });
-                        });
 
-                        let eq_opt = cached.balanced(rxn);
-                        let eq_resp = if let Some(eq) = eq_opt {
-                            ui.add(egui::Label::new(equation_job(eq, 13.0, pal, true)).truncate())
-                        } else {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format_def_plain(rxn))
-                                        .size(12.4)
-                                        .family(FontFamily::Monospace)
-                                        .color(pal.text),
-                                )
-                                .truncate(),
-                            )
-                        };
-                        if let Some(eq) = eq_opt {
-                            eq_resp.on_hover_text(eq.format_plain(true));
-                        }
+                            ui.add_space(8.0);
+                            egui::Frame {
+                                fill: pal.panel_alt,
+                                stroke: Stroke::new(1.0_f32, pal.border),
+                                corner_radius: CornerRadius::same(3),
+                                inner_margin: Margin::same(8),
+                                ..Default::default()
+                            }
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if let Some(eq) = cached.balanced(rxn) {
+                                    ui.label(equation_job(eq, 13.0, pal, true));
+                                } else {
+                                    ui.label(
+                                        RichText::new(&cached.plain_eq)
+                                            .size(12.2)
+                                            .family(FontFamily::Monospace)
+                                            .color(pal.text),
+                                    );
+                                }
+                            });
 
-                        let r_obs = lang.reaction_observations(rxn);
-                        if !r_obs.is_empty() {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(r_obs)
-                                        .size(10.8)
+                            ui.add_space(8.0);
+                            let r_cond = lang.reaction_conditions(rxn);
+                            if !r_cond.is_empty() {
+                                ui.label(
+                                    RichText::new(lang.pick("Conditions", "Condiții"))
+                                        .size(10.5)
+                                        .strong()
                                         .color(pal.muted),
-                                )
-                                .truncate(),
-                            );
-                        }
+                                );
+                                ui.label(RichText::new(r_cond).size(11.6).color(pal.text));
+                                ui.add_space(6.0);
+                            }
+
+                            let r_obs = lang.reaction_observations(rxn);
+                            if !r_obs.is_empty() {
+                                ui.label(
+                                    RichText::new(lang.pick("Observations", "Observații"))
+                                        .size(10.5)
+                                        .strong()
+                                        .color(pal.muted),
+                                );
+                                ui.label(RichText::new(r_obs).size(11.5).color(pal.text));
+                                ui.add_space(8.0);
+                            }
+
+                            let load_btn = egui::Button::new(
+                                RichText::new(lang.pick(
+                                    "Load into Calculator",
+                                    "Încarcă în Calculator",
+                                ))
+                                .size(12.0)
+                                .color(Color32::WHITE),
+                            )
+                            .fill(pal.accent)
+                            .stroke(Stroke::new(1.0_f32, pal.accent))
+                            .corner_radius(CornerRadius::same(3))
+                            .min_size(Vec2::new(ui.available_width().max(120.0), 28.0));
+                            if ui.add(load_btn).clicked() {
+                                to_load = Some(rxn);
+                            }
+                        });
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new(lang.pick(
+                                "Select a reaction to inspect",
+                                "Selectează o reacție pentru detalii",
+                            ))
+                            .color(pal.muted),
+                        );
                     });
                 }
+            });
+
+        // Main compact virtualized sortable table
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.inner_margin(Margin {
+                left: 0,
+                right: 6,
+                top: 0,
+                bottom: 0,
+            }))
+            .show_inside(ui, |ui| {
+                if matched == 0 {
+                    ui.add_space(28.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(lang.pick(
+                                "No reactions match the active filters.",
+                                "Nicio reacție nu corespunde filtrelor active.",
+                            ))
+                            .color(pal.muted),
+                        );
+                        if ui
+                            .button(lang.pick("Clear all filters", "Șterge toate filtrele"))
+                            .clicked()
+                        {
+                            self.rxn_search.clear();
+                            self.rxn_category = None;
+                            self.rxn_community_only = false;
+                            self.rxn_sort = None;
+                            self.rxn_filter_ready = false;
+                        }
+                    });
+                    return;
+                }
+
+                let avail_w = ui.available_width();
+                let table_w = (avail_w - 12.0).max(520.0);
+                let cols = RxnTableCols::compute(table_w);
+
+                // Sortable header bar
+                let header_h = 24.0;
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let (h_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(table_w, header_h), Sense::hover());
+                ui.painter()
+                    .rect_filled(h_rect, CornerRadius::same(2), pal.panel_alt);
+
+                let h_font = FontId::proportional(10.5);
+                let mut clicked_sort: Option<RxnSortCol> = None;
+                if draw_rxn_sort_header(
+                    ui,
+                    h_rect,
+                    cols.equation,
+                    RxnSortCol::Equation,
+                    self.rxn_sort,
+                    lang.pick("Equation", "Ecuație"),
+                    Align2::LEFT_CENTER,
+                    h_font.clone(),
+                    pal,
+                    lang,
+                ) {
+                    clicked_sort = Some(RxnSortCol::Equation);
+                }
+                if draw_rxn_sort_header(
+                    ui,
+                    h_rect,
+                    cols.name,
+                    RxnSortCol::Name,
+                    self.rxn_sort,
+                    lang.pick("Name", "Nume"),
+                    Align2::LEFT_CENTER,
+                    h_font.clone(),
+                    pal,
+                    lang,
+                ) {
+                    clicked_sort = Some(RxnSortCol::Name);
+                }
+                if draw_rxn_sort_header(
+                    ui,
+                    h_rect,
+                    cols.category,
+                    RxnSortCol::Category,
+                    self.rxn_sort,
+                    lang.pick("Category", "Categorie"),
+                    Align2::LEFT_CENTER,
+                    h_font.clone(),
+                    pal,
+                    lang,
+                ) {
+                    clicked_sort = Some(RxnSortCol::Category);
+                }
+                if let Some(cond_span) = cols.conditions {
+                    if draw_rxn_sort_header(
+                        ui,
+                        h_rect,
+                        cond_span,
+                        RxnSortCol::Conditions,
+                        self.rxn_sort,
+                        lang.pick("Conditions", "Condiții"),
+                        Align2::LEFT_CENTER,
+                        h_font.clone(),
+                        pal,
+                        lang,
+                    ) {
+                        clicked_sort = Some(RxnSortCol::Conditions);
+                    }
+                }
+                if draw_rxn_sort_header(
+                    ui,
+                    h_rect,
+                    cols.dh,
+                    RxnSortCol::Dh,
+                    self.rxn_sort,
+                    "ΔH° (kJ)",
+                    Align2::RIGHT_CENTER,
+                    h_font.clone(),
+                    pal,
+                    lang,
+                ) {
+                    clicked_sort = Some(RxnSortCol::Dh);
+                }
+                {
+                    let r = rxn_col_rect(h_rect, cols.action);
+                    ui.painter().with_clip_rect(r.shrink(1.0)).text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        lang.pick("Load", "Înc."),
+                        h_font,
+                        pal.muted,
+                    );
+                }
+                ui.painter().rect_stroke(
+                    h_rect,
+                    CornerRadius::same(2),
+                    Stroke::new(1.0_f32, pal.border),
+                    StrokeKind::Inside,
+                );
+
+                if let Some(col) = clicked_sort {
+                    self.toggle_rxn_sort(col);
+                    self.ensure_rxn_filter();
+                }
+
+                let row_h = 28.0_f32;
+                ScrollArea::vertical()
+                    .id_salt("reactions_browser_scroll")
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_h, self.rxn_filtered.len(), |ui, range| {
+                        for vis_i in range {
+                            let rxn_idx = self.rxn_filtered[vis_i];
+                            let rxn = snap.rxns[rxn_idx];
+                            let cached = &snap.entries[rxn_idx];
+                            let cat_fg = reaction_category_color(rxn.category, pal);
+                            let selected = self.rxn_selected_idx == Some(rxn_idx);
+
+                            let (row_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(table_w, row_h), Sense::hover());
+
+                            let act_rect = rxn_col_rect(row_rect, cols.action);
+                            let btn_rect = Rect::from_center_size(
+                                act_rect.center(),
+                                Vec2::new((act_rect.width() - 8.0).clamp(36.0, 48.0), 20.0),
+                            );
+                            let body_rect = Rect::from_min_max(
+                                row_rect.min,
+                                Pos2::new(
+                                    (act_rect.left() - 2.0).max(row_rect.left() + 40.0),
+                                    row_rect.bottom(),
+                                ),
+                            );
+
+                            let body_resp = ui.interact(
+                                body_rect,
+                                ui.id().with(("rxn_tbl_row", rxn_idx)),
+                                Sense::click(),
+                            );
+                            let hovered = body_resp.hovered();
+
+                            let bg = if selected {
+                                pal.accent_soft
+                            } else if hovered {
+                                blend(pal.panel, pal.accent, if pal.dark { 0.14 } else { 0.09 })
+                            } else if vis_i % 2 == 0 {
+                                pal.panel
+                            } else {
+                                blend(pal.panel, pal.panel_alt, 0.42)
+                            };
+
+                            let p = ui.painter();
+                            p.rect_filled(row_rect, CornerRadius::ZERO, bg);
+                            if selected {
+                                p.rect_filled(
+                                    Rect::from_min_size(
+                                        row_rect.min,
+                                        Vec2::new(3.0, row_rect.height()),
+                                    ),
+                                    CornerRadius::ZERO,
+                                    pal.accent,
+                                );
+                            }
+                            p.line_segment(
+                                [row_rect.left_bottom(), row_rect.right_bottom()],
+                                Stroke::new(1.0_f32, blend(pal.bg, pal.border, 0.50)),
+                            );
+
+                            // Equation column
+                            {
+                                let r = rxn_col_rect(row_rect, cols.equation);
+                                let mut job = if let Some(eq) = cached.balanced(rxn) {
+                                    equation_job(eq, 11.4, pal, false)
+                                } else {
+                                    let mut j = LayoutJob::default();
+                                    j.append(
+                                        &cached.plain_eq,
+                                        0.0,
+                                        TextFormat {
+                                            font_id: FontId::monospace(11.0),
+                                            color: pal.text,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    j
+                                };
+                                job.wrap =
+                                    TextWrapping::truncate_at_width((r.width() - 8.0).max(20.0));
+                                let g = ui.fonts(|f| f.layout_job(job));
+                                p.with_clip_rect(r.shrink2(Vec2::new(3.0, 1.0))).galley(
+                                    Pos2::new(r.left() + 6.0, r.center().y - g.size().y * 0.5),
+                                    g,
+                                    pal.text,
+                                );
+                            }
+
+                            // Name column (+ optional DB tag)
+                            {
+                                let r = rxn_col_rect(row_rect, cols.name);
+                                let mut job = LayoutJob::default();
+                                if rxn.is_community {
+                                    job.append(
+                                        "[DB] ",
+                                        0.0,
+                                        TextFormat {
+                                            font_id: FontId::monospace(10.0),
+                                            color: pal.ok,
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                job.append(
+                                    lang.reaction_name(rxn),
+                                    0.0,
+                                    TextFormat {
+                                        font_id: FontId::proportional(11.3),
+                                        color: pal.text,
+                                        ..Default::default()
+                                    },
+                                );
+                                job.wrap =
+                                    TextWrapping::truncate_at_width((r.width() - 8.0).max(20.0));
+                                let g = ui.fonts(|f| f.layout_job(job));
+                                p.with_clip_rect(r.shrink2(Vec2::new(3.0, 1.0))).galley(
+                                    Pos2::new(r.left() + 5.0, r.center().y - g.size().y * 0.5),
+                                    g,
+                                    pal.text,
+                                );
+                            }
+
+                            // Category pill
+                            {
+                                let r = rxn_col_rect(row_rect, cols.category);
+                                let pill = Rect::from_center_size(
+                                    Pos2::new(r.left() + (r.width() - 6.0) * 0.5 + 3.0, r.center().y),
+                                    Vec2::new((r.width() - 8.0).min(96.0), 17.0),
+                                );
+                                let pill_bg =
+                                    blend(pal.panel, cat_fg, if pal.dark { 0.24 } else { 0.14 });
+                                p.rect_filled(pill, CornerRadius::same(2), pill_bg);
+                                p.rect_stroke(
+                                    pill,
+                                    CornerRadius::same(2),
+                                    Stroke::new(1.0_f32, blend(pill_bg, cat_fg, 0.35)),
+                                    StrokeKind::Inside,
+                                );
+                                p.with_clip_rect(pill.shrink(1.0)).text(
+                                    pill.center(),
+                                    Align2::CENTER_CENTER,
+                                    lang.reaction_cat(rxn.category),
+                                    FontId::proportional(9.8),
+                                    cat_fg,
+                                );
+                            }
+
+                            // Conditions
+                            if let Some(cond_span) = cols.conditions {
+                                let r = rxn_col_rect(row_rect, cond_span);
+                                let mut job = LayoutJob::default();
+                                job.append(
+                                    lang.reaction_conditions(rxn),
+                                    0.0,
+                                    TextFormat {
+                                        font_id: FontId::proportional(10.5),
+                                        color: pal.muted,
+                                        ..Default::default()
+                                    },
+                                );
+                                job.wrap =
+                                    TextWrapping::truncate_at_width((r.width() - 8.0).max(16.0));
+                                let g = ui.fonts(|f| f.layout_job(job));
+                                p.with_clip_rect(r.shrink2(Vec2::new(2.0, 1.0))).galley(
+                                    Pos2::new(r.left() + 4.0, r.center().y - g.size().y * 0.5),
+                                    g,
+                                    pal.muted,
+                                );
+                            }
+
+                            // ΔH°
+                            {
+                                let r = rxn_col_rect(row_rect, cols.dh);
+                                let (txt, col) = match rxn.dh_kj_mol {
+                                    Some(d) => (format!("{d:+.1}"), thermo_color(d, pal)),
+                                    None => ("—".to_owned(), pal.muted),
+                                };
+                                p.text(
+                                    Pos2::new(r.right() - 6.0, r.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    txt,
+                                    FontId::monospace(10.6),
+                                    col,
+                                );
+                            }
+
+                            // Compact Load button
+                            let btn_resp = ui
+                                .interact(
+                                    btn_rect,
+                                    ui.id().with(("rxn_tbl_load", rxn_idx)),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            let btn_fill = if btn_resp.hovered() {
+                                pal.accent
+                            } else {
+                                pal.accent_soft
+                            };
+                            let btn_fg = if btn_resp.hovered() {
+                                Color32::WHITE
+                            } else {
+                                pal.accent
+                            };
+                            p.rect_filled(btn_rect, CornerRadius::same(2), btn_fill);
+                            p.rect_stroke(
+                                btn_rect,
+                                CornerRadius::same(2),
+                                Stroke::new(1.0_f32, pal.accent),
+                                StrokeKind::Inside,
+                            );
+                            p.text(
+                                btn_rect.center(),
+                                Align2::CENTER_CENTER,
+                                lang.pick("Load", "Înc."),
+                                FontId::proportional(10.3),
+                                btn_fg,
+                            );
+
+                            if btn_resp.clicked() || body_resp.double_clicked() {
+                                self.rxn_selected_idx = Some(rxn_idx);
+                                to_load = Some(rxn);
+                            } else if body_resp.clicked() {
+                                self.rxn_selected_idx = Some(rxn_idx);
+                            }
+
+                            body_resp.on_hover_ui(|ui| {
+                                ui.set_max_width(420.0);
+                                ui.label(
+                                    RichText::new(lang.reaction_name(rxn))
+                                        .strong()
+                                        .size(11.8)
+                                        .color(pal.text),
+                                );
+                                if let Some(eq) = cached.balanced(rxn) {
+                                    ui.label(equation_job(eq, 11.8, pal, true));
+                                }
+                                let obs = lang.reaction_observations(rxn);
+                                if !obs.is_empty() {
+                                    ui.label(RichText::new(obs).size(10.8).color(pal.muted));
+                                }
+                            });
+                        }
+                    });
             });
 
         if let Some(rxn) = to_load {
@@ -4648,11 +5502,22 @@ impl eframe::App for ChimSimApp {
         }
         for notice in self.community.poll() {
             match notice {
-                crate::community::CommunityNotice::Synced { loaded } => {
+                crate::community::CommunityNotice::Synced { loaded, reactions: rxn_loaded } => {
+                    self.rxn_filter_ready = false;
                     self.recompute();
                     let msg = match self.lang {
-                        Lang::En => format!("Loaded {loaded} community solutions & substances from PostgreSQL"),
-                        Lang::Ro => format!("Încărcate {loaded} soluții și substanțe din PostgreSQL"),
+                        Lang::En if rxn_loaded > 0 => format!(
+                            "Loaded {loaded} substances & {rxn_loaded} custom reactions from PostgreSQL"
+                        ),
+                        Lang::Ro if rxn_loaded > 0 => format!(
+                            "Încărcate {loaded} substanțe și {rxn_loaded} reacții din PostgreSQL"
+                        ),
+                        Lang::En => {
+                            format!("Loaded {loaded} community solutions & substances from PostgreSQL")
+                        }
+                        Lang::Ro => {
+                            format!("Încărcate {loaded} soluții și substanțe din PostgreSQL")
+                        }
                     };
                     self.set_toast(msg);
                 }
@@ -4675,6 +5540,21 @@ impl eframe::App for ChimSimApp {
                     let msg = match self.lang {
                         Lang::En => format!("Saved to PostgreSQL: {name}"),
                         Lang::Ro => format!("Salvat în PostgreSQL: {name}"),
+                    };
+                    self.set_toast(msg);
+                }
+                crate::community::CommunityNotice::ReactionCreated { id, name } => {
+                    self.show_rxn_creator_win = false;
+                    self.rxn_filter_ready = false;
+                    let all_rxns = reactions::all();
+                    if let Some(pos) = all_rxns.iter().position(|r| r.id == id) {
+                        self.rxn_selected_idx = Some(pos);
+                    }
+                    self.tab = Tab::Reactions;
+                    self.recompute();
+                    let msg = match self.lang {
+                        Lang::En => format!("Saved reaction to PostgreSQL: {name}"),
+                        Lang::Ro => format!("Reacție salvată în PostgreSQL: {name}"),
                     };
                     self.set_toast(msg);
                 }
@@ -4772,7 +5652,7 @@ impl eframe::App for ChimSimApp {
                         pending_action = Some(act);
                     }
                 }
-                Tab::Reactions => self.draw_reactions_tab(ui, &pal),
+                Tab::Reactions => self.draw_reactions_tab(ui, ctx, &pal),
                 Tab::Tools => self.draw_tools_tab(ui, &pal),
             });
 
@@ -4785,6 +5665,9 @@ impl eframe::App for ChimSimApp {
         }
         if self.show_creator_win {
             self.draw_creator_window(ctx, &pal);
+        }
+        if self.show_rxn_creator_win {
+            self.draw_rxn_creator_window(ctx, &pal);
         }
     }
 }
@@ -5409,7 +6292,7 @@ fn find_matching_curated(eq: &BalancedEquation) -> Option<&'static ReactionDef> 
     lhs.sort();
     rhs.sort();
 
-    reactions::all().iter().find(|rxn| {
+    reactions::all().iter().copied().find(|rxn| {
         if rxn.reactants.len() != lhs.len() || rxn.products.len() != rhs.len() {
             return false;
         }
@@ -5798,5 +6681,362 @@ fn parse_opt_f64(raw: &str) -> Result<Option<f64>, ()> {
     match normalized.parse::<f64>() {
         Ok(v) if v.is_finite() => Ok(Some(v)),
         _ => Err(()),
+    }
+}
+
+struct RxnTableCols {
+    equation: (f32, f32),
+    name: (f32, f32),
+    category: (f32, f32),
+    conditions: Option<(f32, f32)>,
+    dh: (f32, f32),
+    action: (f32, f32),
+}
+
+impl RxnTableCols {
+    fn compute(total_w: f32) -> Self {
+        let show_cond = total_w >= 780.0;
+        let eq_w = (total_w * 0.34).clamp(180.0, 360.0);
+        let cat_w = 104.0;
+        let cond_w = if show_cond { 150.0 } else { 0.0 };
+        let dh_w = 78.0;
+        let act_w = 54.0;
+        let name_w = (total_w - eq_w - cat_w - cond_w - dh_w - act_w).max(120.0);
+        let mut x = 0.0;
+        let mut next = |w: f32| {
+            let span = (x, w);
+            x += w;
+            span
+        };
+        let equation = next(eq_w);
+        let name = next(name_w);
+        let category = next(cat_w);
+        let conditions = if show_cond { Some(next(cond_w)) } else { None };
+        let dh = next(dh_w);
+        let action = next(act_w);
+        Self {
+            equation,
+            name,
+            category,
+            conditions,
+            dh,
+            action,
+        }
+    }
+}
+
+fn rxn_col_rect(row: Rect, span: (f32, f32)) -> Rect {
+    Rect::from_min_max(
+        Pos2::new(row.left() + span.0, row.top()),
+        Pos2::new(row.left() + span.0 + span.1, row.bottom()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rxn_sort_header(
+    ui: &mut egui::Ui,
+    header_rect: Rect,
+    span: (f32, f32),
+    col: RxnSortCol,
+    active_sort: Option<(RxnSortCol, RxnSortDir)>,
+    text: &str,
+    align: Align2,
+    font: FontId,
+    pal: &Palette,
+    lang: Lang,
+) -> bool {
+    let r = rxn_col_rect(header_rect, span);
+    let resp = ui
+        .interact(r, ui.id().with(("rxn_sort_hdr", col)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let active_dir = active_sort.and_then(|(c, d)| (c == col).then_some(d));
+    let hovered = resp.hovered();
+
+    let painter = ui.painter();
+    if active_dir.is_some() {
+        let fill = blend(pal.panel_alt, pal.accent, if pal.dark { 0.22 } else { 0.14 });
+        painter.rect_filled(r.shrink(1.0), CornerRadius::same(1), fill);
+    } else if hovered {
+        let fill = blend(pal.panel_alt, pal.accent, if pal.dark { 0.12 } else { 0.08 });
+        painter.rect_filled(r.shrink(1.0), CornerRadius::same(1), fill);
+    }
+
+    let color = if active_dir.is_some() {
+        pal.accent
+    } else if hovered {
+        pal.text
+    } else {
+        pal.muted
+    };
+
+    let tri_space = if active_dir.is_some() { 11.0 } else { 0.0 };
+    let text_pos = match align {
+        Align2::LEFT_CENTER => Pos2::new(r.left() + 6.0, r.center().y),
+        Align2::RIGHT_CENTER => Pos2::new(r.right() - 6.0 - tri_space, r.center().y),
+        _ => Pos2::new(r.center().x - tri_space * 0.5, r.center().y),
+    };
+    let galley = painter.layout_no_wrap(text.to_owned(), font, color);
+    let text_rect = align.anchor_size(text_pos, galley.size());
+    painter
+        .with_clip_rect(r.shrink(1.0))
+        .galley(text_rect.min, galley, color);
+
+    if let Some(dir) = active_dir {
+        let cx = match align {
+            Align2::RIGHT_CENTER => r.right() - 9.0,
+            _ => (text_rect.right() + 6.0).min(r.right() - 6.0),
+        };
+        let cy = r.center().y;
+        let pts = match dir {
+            RxnSortDir::Asc => vec![
+                Pos2::new(cx, cy - 2.6),
+                Pos2::new(cx + 3.2, cy + 2.4),
+                Pos2::new(cx - 3.2, cy + 2.4),
+            ],
+            RxnSortDir::Desc => vec![
+                Pos2::new(cx - 3.2, cy - 2.4),
+                Pos2::new(cx + 3.2, cy - 2.4),
+                Pos2::new(cx, cy + 2.6),
+            ],
+        };
+        painter.add(egui::Shape::convex_polygon(pts, pal.accent, Stroke::NONE));
+    }
+
+    let hint = match active_dir {
+        Some(RxnSortDir::Asc) => lang.pick(
+            "Sorted ascending · click for descending",
+            "Sortat crescător · click pentru descrescător",
+        ),
+        Some(RxnSortDir::Desc) => lang.pick(
+            "Sorted descending · click to reset",
+            "Sortat descrescător · click pentru resetare",
+        ),
+        None => lang.pick(
+            "Click to sort ascending / descending",
+            "Click pentru sortare crescătoare / descrescătoare",
+        ),
+    };
+    resp.on_hover_text(hint).clicked()
+}
+
+fn cmp_rxn_str_ci(a: &str, b: &str) -> Ordering {
+    let mut ai = a.chars().flat_map(|c| c.to_lowercase());
+    let mut bi = b.chars().flat_map(|c| c.to_lowercase());
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(x), Some(y)) => {
+                let ord = x.cmp(&y);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+        }
+    }
+}
+
+fn sort_rxn_indices(
+    indices: &mut [usize],
+    snap: &ReactionCacheSnap,
+    col: RxnSortCol,
+    dir: RxnSortDir,
+    lang: Lang,
+) {
+    indices.sort_by(|&ia, &ib| {
+        let a = snap.rxns[ia];
+        let b = snap.rxns[ib];
+        let primary = match col {
+            RxnSortCol::Equation => {
+                let ord = cmp_rxn_str_ci(&snap.entries[ia].plain_eq, &snap.entries[ib].plain_eq);
+                if dir == RxnSortDir::Asc { ord } else { ord.reverse() }
+            }
+            RxnSortCol::Name => {
+                let ord = cmp_rxn_str_ci(lang.reaction_name(a), lang.reaction_name(b));
+                if dir == RxnSortDir::Asc { ord } else { ord.reverse() }
+            }
+            RxnSortCol::Category => {
+                let ord = cmp_rxn_str_ci(lang.reaction_cat(a.category), lang.reaction_cat(b.category));
+                if dir == RxnSortDir::Asc { ord } else { ord.reverse() }
+            }
+            RxnSortCol::Conditions => {
+                let ord = cmp_rxn_str_ci(lang.reaction_conditions(a), lang.reaction_conditions(b));
+                if dir == RxnSortDir::Asc { ord } else { ord.reverse() }
+            }
+            RxnSortCol::Dh => match (a.dh_kj_mol, b.dh_kj_mol) {
+                (Some(x), Some(y)) => {
+                    let ord = x.total_cmp(&y);
+                    if dir == RxnSortDir::Asc { ord } else { ord.reverse() }
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            },
+        };
+        primary
+            .then_with(|| cmp_rxn_str_ci(a.name, b.name))
+            .then_with(|| a.id.cmp(b.id))
+    });
+}
+
+struct ReactionDraft {
+    name: String,
+    equation: String,
+    category: ReactionCategory,
+    conditions: String,
+    dh_kj_mol: String,
+    observations: String,
+}
+
+impl Default for ReactionDraft {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            equation: String::new(),
+            category: ReactionCategory::AcidBase,
+            conditions: String::new(),
+            dh_kj_mol: String::new(),
+            observations: String::new(),
+        }
+    }
+}
+
+impl ReactionDraft {
+    fn apply_example_acid_base(&mut self) {
+        self.name = "Oxalic acid + Potassium hydroxide".to_owned();
+        self.equation = "H2C2O4(aq) + KOH(aq) -> K2C2O4(aq) + H2O(l)".to_owned();
+        self.category = ReactionCategory::AcidBase;
+        self.conditions = "Room temperature, aqueous".to_owned();
+        self.dh_kj_mol = "-106.0".to_owned();
+        self.observations = "Clear exothermic neutralization forming potassium oxalate.".to_owned();
+    }
+
+    fn apply_example_precip(&mut self) {
+        self.name = "Barium peroxide + Dilute sulfuric acid".to_owned();
+        self.equation = "BaO2(s) + H2SO4(aq) -> BaSO4(s) + H2O2(aq)".to_owned();
+        self.category = ReactionCategory::Precipitation;
+        self.conditions = "0 °C, dilute aqueous".to_owned();
+        self.dh_kj_mol.clear();
+        self.observations = "White BaSO4 precipitates leaving aqueous hydrogen peroxide.".to_owned();
+    }
+
+    fn apply_example_redox(&mut self) {
+        self.name = "Iron(III) chloride + Potassium iodide".to_owned();
+        self.equation = "FeCl3(aq) + KI(aq) -> FeCl2(aq) + KCl(aq) + I2(s)".to_owned();
+        self.category = ReactionCategory::Redox;
+        self.conditions = "Room temperature, aqueous".to_owned();
+        self.dh_kj_mol.clear();
+        self.observations = "Solution turns dark brown as iodine forms.".to_owned();
+    }
+
+    fn parse_and_balance(&self) -> Result<(engine::ParsedEquation, BalancedEquation), String> {
+        let parsed = engine::parse_equation(self.equation.trim())?;
+        if parsed.reactants.is_empty() || parsed.products.is_empty() {
+            return Err("Enter reactants and products separated by -> or <=>.".to_owned());
+        }
+        let r_refs: Vec<(&str, &str)> = parsed
+            .reactants
+            .iter()
+            .map(|t| (t.formula.as_str(), t.phase.unwrap_or(Phase::Unknown).code()))
+            .collect();
+        let p_refs: Vec<(&str, &str)> = parsed
+            .products
+            .iter()
+            .map(|t| (t.formula.as_str(), t.phase.unwrap_or(Phase::Unknown).code()))
+            .collect();
+        let balanced = engine::balance_species(&r_refs, &p_refs, parsed.reversible)?;
+        if balanced.nullity != 1 {
+            return Err(format!(
+                "Reaction is not uniquely balanced (nullity = {}).",
+                balanced.nullity
+            ));
+        }
+        Ok((parsed, balanced))
+    }
+
+    fn build_payload(
+        &self,
+        parsed: Option<engine::ParsedEquation>,
+    ) -> Result<crate::community::CreateReactionPayload, (&'static str, &'static str)> {
+        let name = self.name.trim();
+        if name.len() < 2 {
+            return Err(("Enter a reaction name (2+ chars).", "Introdu un nume de reacție (2+ caractere)."));
+        }
+        let Some(parsed) = parsed else {
+            return Err((
+                "Enter a valid uniquely balanced chemical equation.",
+                "Introdu o ecuație chimică validă și unic echilibrată.",
+            ));
+        };
+        let dh_kj_mol = parse_opt_f64(&self.dh_kj_mol)
+            .map_err(|_| ("ΔH° must be a valid number.", "ΔH° trebuie să fie un număr."))?;
+
+        Ok(crate::community::CreateReactionPayload {
+            name: name.to_owned(),
+            category: self.category.wire_name().to_owned(),
+            reactants: parsed
+                .reactants
+                .into_iter()
+                .map(|t| crate::community::CreateReactionSpecies {
+                    formula: t.formula,
+                    phase: t.phase.unwrap_or(Phase::Unknown).code().to_owned(),
+                })
+                .collect(),
+            products: parsed
+                .products
+                .into_iter()
+                .map(|t| crate::community::CreateReactionSpecies {
+                    formula: t.formula,
+                    phase: t.phase.unwrap_or(Phase::Unknown).code().to_owned(),
+                })
+                .collect(),
+            reversible: parsed.reversible,
+            conditions: self.conditions.trim().to_owned(),
+            dh_kj_mol,
+            observations: self.observations.trim().to_owned(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_reactions_asc_desc_and_none_last() {
+        let snap = reaction_cache();
+        let mut idx: Vec<usize> = (0..snap.rxns.len()).collect();
+
+        sort_rxn_indices(&mut idx, &snap, RxnSortCol::Name, RxnSortDir::Asc, Lang::En);
+        let first_asc = snap.rxns[idx[0]].name;
+        sort_rxn_indices(&mut idx, &snap, RxnSortCol::Name, RxnSortDir::Desc, Lang::En);
+        let first_desc = snap.rxns[idx[0]].name;
+        assert_ne!(first_asc, first_desc);
+
+        // Missing ΔH° stays at the end in both ascending and descending sort.
+        for dir in [RxnSortDir::Asc, RxnSortDir::Desc] {
+            sort_rxn_indices(&mut idx, &snap, RxnSortCol::Dh, dir, Lang::En);
+            let mut seen_none = false;
+            for &i in &idx {
+                if snap.rxns[i].dh_kj_mol.is_none() {
+                    seen_none = true;
+                } else {
+                    assert!(!seen_none, "Some(dh) appeared after None in {dir:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reaction_draft_balances_and_builds_payload() {
+        let mut d = ReactionDraft::default();
+        d.apply_example_precip();
+        let (parsed, bal) = d.parse_and_balance().expect("example must balance");
+        assert_eq!(bal.nullity, 1);
+        let payload = d.build_payload(Some(parsed)).expect("payload valid");
+        assert_eq!(payload.category, "Precipitation");
+        assert_eq!(payload.reactants.len(), 2);
+        assert_eq!(payload.products.len(), 2);
     }
 }

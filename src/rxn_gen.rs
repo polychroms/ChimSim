@@ -171,6 +171,8 @@ pub(crate) fn build_catalog() -> ReactionCatalog {
                 conditions: leak_str(g.conditions),
                 dh_kj_mol: g.dh_kj_mol,
                 observations: leak_str(g.observations),
+                is_community: false,
+                author: "",
             };
             let ro = (
                 leak_str(g.ro_name),
@@ -270,7 +272,7 @@ mod tests {
             all.len()
         );
         let mut by_cat: BTreeMap<&'static str, usize> = BTreeMap::new();
-        for r in all {
+        for &r in all.iter() {
             *by_cat.entry(r.category.label()).or_default() += 1;
         }
         println!("FULL DEDUPLICATED REACTION CATALOG: {} | {:?}", all.len(), by_cat);

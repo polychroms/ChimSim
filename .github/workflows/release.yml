@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.5.1)'
+        description: 'Release tag (e.g. v0.6.0)'
         required: true
-        default: 'v0.5.1'
+        default: 'v0.6.0'
         type: string
 
 permissions:
@@ -907,10 +907,10 @@ jobs:
           - Mix Reactants and Custom Equation modes with limiting reagent, stoichiometry, ideal gas law, Hess's law \`ΔH°\` / \`ΔG°\`, and estimated aqueous \`ΔT\` & \`pH\`
           - 2D stoichiometry bar chart and reaction energy profile
           - Interactive 118-element Periodic Table with 9 heatmap modes and dockable compact picker
-          - **10,868 uniquely balanced reaction presets** across all 14 categories (Acid-Base, Precipitation, Single & Double Displacement, Synthesis, Decomposition, Thermal, Combustion, Organic, Gas Evolution, Redox, Hydrolysis, Complexation, Ionic / Half) with full English + Romanian localization and fast indexed matching
+          - **10,868 uniquely balanced reaction presets** across all 14 categories with a compact **Library-style sortable table** (\`Equation\`, \`Name\`, \`Category\`, \`Conditions\`, \`ΔH°\`), right-side detail inspector, full \`EN\` / \`RO\` localization, and fast indexed matching
+          - **User-Generated Reactions & Substances (PostgreSQL)**: signed-in users can create and share both custom solutions/substances AND custom uniquely-balanced reaction presets (shared **50 / 24h** per-account quota, synced automatically on Web and on-demand on Desktop via \`https://chimsim.polychroms.dev\`)
           - 1,220 built-in substances and stock solutions (+11,396 seeded in PostgreSQL)
-          - **Sortable Library Columns**: click any Library column header (\`Formula\`, \`Name & Aliases\`, \`Category\`, \`Phase\`, \`M (mol/L)\`, \`Molar Mass\`, \`ΔHf°\`, \`Solubility\`) to toggle ascending / descending organization
-          - **PostgreSQL Community Library & Accounts**: bottom-bar button on desktop downloads **+11,000 extra solutions, buffers, hydrates & salts** on demand (auto-loaded on Web); creating custom substances requires account sign-in and enforces a **50 / 24h per-account limit**
+          - **Sortable Library Columns**: click any Library or Reactions column header to toggle ascending / descending organization
           - 4 utility tools: Molar Mass & composition bar, Solution Prep, \`C1·V1 = C2·V2\` Dilution, and Empirical/Molecular Formula
           - Full English / Romanian (\`EN\` / \`RO\`) toggle and Dark / Light themes
 

@@ -1486,52 +1486,70 @@ struct IndexedRxn {
 }
 
 struct MatchIndex {
+    rxns: std::sync::Arc<Vec<&'static ReactionDef>>,
     entries: Vec<IndexedRxn>,
     by_stripped: std::collections::HashMap<String, Vec<usize>>,
 }
 
-static MATCH_INDEX: std::sync::OnceLock<MatchIndex> = std::sync::OnceLock::new();
+static MATCH_INDEX: std::sync::OnceLock<std::sync::RwLock<(u64, std::sync::Arc<MatchIndex>)>> =
+    std::sync::OnceLock::new();
 
-fn match_index() -> &'static MatchIndex {
-    MATCH_INDEX.get_or_init(|| {
-        let rxns = reactions::all();
-        let mut entries = Vec::with_capacity(rxns.len());
-        let mut by_stripped: std::collections::HashMap<String, Vec<usize>> =
-            std::collections::HashMap::with_capacity(2048);
+fn build_match_index() -> std::sync::Arc<MatchIndex> {
+    let rxns = reactions::all();
+    let mut entries = Vec::with_capacity(rxns.len());
+    let mut by_stripped: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::with_capacity(2048);
 
-        for (idx, rxn) in rxns.iter().enumerate() {
-            let mut r_exact = BTreeSet::new();
-            let mut r_stripped = BTreeSet::new();
-            let mut stripped_to_rxn = BTreeMap::new();
-            let mut aq_count = 0usize;
+    for (idx, &rxn) in rxns.iter().enumerate() {
+        let mut r_exact = BTreeSet::new();
+        let mut r_stripped = BTreeSet::new();
+        let mut stripped_to_rxn = BTreeMap::new();
+        let mut aq_count = 0usize;
 
-            for &(formula, phase_code) in rxn.reactants {
-                let canon = canonical_formula(formula);
-                let stripped = strip_hydrate(&canon);
-                stripped_to_rxn
-                    .entry(stripped.clone())
-                    .or_insert_with(|| canon.clone());
-                r_exact.insert(canon);
-                r_stripped.insert(stripped);
-                if Phase::from_code(phase_code) == Phase::Aqueous {
-                    aq_count += 1;
-                }
+        for &(formula, phase_code) in rxn.reactants {
+            let canon = canonical_formula(formula);
+            let stripped = strip_hydrate(&canon);
+            stripped_to_rxn
+                .entry(stripped.clone())
+                .or_insert_with(|| canon.clone());
+            r_exact.insert(canon);
+            r_stripped.insert(stripped);
+            if Phase::from_code(phase_code) == Phase::Aqueous {
+                aq_count += 1;
             }
-            for f in &r_stripped {
-                by_stripped.entry(f.clone()).or_default().push(idx);
-            }
-            entries.push(IndexedRxn {
-                r_exact,
-                r_stripped,
-                stripped_to_rxn,
-                aq_count,
-            });
         }
-        MatchIndex {
-            entries,
-            by_stripped,
+        for f in &r_stripped {
+            by_stripped.entry(f.clone()).or_default().push(idx);
         }
+        entries.push(IndexedRxn {
+            r_exact,
+            r_stripped,
+            stripped_to_rxn,
+            aq_count,
+        });
+    }
+    std::sync::Arc::new(MatchIndex {
+        rxns,
+        entries,
+        by_stripped,
     })
+}
+
+fn match_index() -> std::sync::Arc<MatchIndex> {
+    let ver = reactions::version();
+    let lock = MATCH_INDEX.get_or_init(|| std::sync::RwLock::new((ver, build_match_index())));
+    {
+        let guard = lock.read().unwrap();
+        if guard.0 == ver {
+            return std::sync::Arc::clone(&guard.1);
+        }
+    }
+    let mut guard = lock.write().unwrap();
+    if guard.0 != ver {
+        guard.0 = ver;
+        guard.1 = build_match_index();
+    }
+    std::sync::Arc::clone(&guard.1)
 }
 
 pub fn match_reactions(reactant_formulas: &[String]) -> ReactionMatches {
@@ -1565,8 +1583,8 @@ pub fn match_reactions(reactant_formulas: &[String]) -> ReactionMatches {
     let mut user_no_h2o = user_stripped.clone();
     let has_water = user_no_h2o.remove("H2O");
 
-    let rxns = reactions::all();
     let mindex = match_index();
+    let rxns = &mindex.rxns;
     let mut seen = vec![false; rxns.len()];
     let mut candidates = Vec::new();
     for f in &user_stripped {
@@ -1586,7 +1604,7 @@ pub fn match_reactions(reactant_formulas: &[String]) -> ReactionMatches {
     let mut sug_cands: Vec<(usize, usize, usize, usize)> = Vec::new();
 
     for idx in candidates {
-        let rxn = &rxns[idx];
+        let rxn = rxns[idx];
         let ir = &mindex.entries[idx];
         if ir.r_stripped.is_empty() {
             continue;
@@ -1707,7 +1725,7 @@ pub fn match_reactions(reactant_formulas: &[String]) -> ReactionMatches {
     });
     let mut suggestions = Vec::with_capacity(20);
     for (_, _, _, idx) in sug_cands.into_iter().take(24) {
-        let rxn = &rxns[idx];
+        let rxn = rxns[idx];
         let ir = &mindex.entries[idx];
         if let Ok(balanced) = balance_species(rxn.reactants, rxn.products, rxn.reversible) {
             let missing: Vec<String> = ir
@@ -2829,7 +2847,7 @@ mod tests {
         );
         let mut ids = BTreeSet::new();
         let mut failures = Vec::new();
-        for rxn in rxns {
+        for &rxn in rxns.iter() {
             if !ids.insert(rxn.id) {
                 failures.push(format!("duplicate reaction id '{}'", rxn.id));
             }
