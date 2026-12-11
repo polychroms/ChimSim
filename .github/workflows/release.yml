@@ -461,6 +461,12 @@ jobs:
           }
           "CMAKE_PREFIX_PATH=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      - name: Setup MSVC Developer Env
+        if: matrix.variant == 'ai'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
       - name: Build release binary
         shell: pwsh
         env:
@@ -469,6 +475,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:VARIANT -eq 'ai') {
+            if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+              choco install ninja -y --no-progress
+              if ($LASTEXITCODE -ne 0) { throw "Failed to install ninja." }
+            }
+            $env:CMAKE_GENERATOR = 'Ninja'
             $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
             cargo build --release --locked
           } else {
