@@ -1,0 +1,11 @@
+# Keep Cargo.lock tracked for reproducible application binary builds.
+/target/
+/dist/
+*.AppImage
+*.deb
+*.rpm
+*.pkg.tar.zst
+*.dmg
+*.part
+.DS_Store
+Thumbs.db

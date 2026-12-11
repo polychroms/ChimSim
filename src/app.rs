@@ -1,0 +1,4596 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use eframe::egui::text::LayoutJob;
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextFormat, Vec2,
+};
+
+use crate::elements;
+use crate::engine::{
+    self, BalancedEquation, DilutionResult, EmpiricalResult, ExperimentRequest, ExperimentResult,
+    QuantityUnit, ReactantInput, ReactionMatch, ReactionMatches, SolutionPrepResult, SpeciesResult,
+    SpeciesStatus,
+};
+use crate::i18n::{self, Lang};
+use crate::llm::{LlmManager, LlmPhase, ReactionPromptInput};
+use crate::reactions;
+use crate::substances;
+use crate::types::{Phase, ReactionCategory, ReactionDef};
+use crate::ui_library::LibraryState;
+use crate::ui_ptable::PTableState;
+use crate::ui_style::{badge, draw_mass_bar, formula_job, install_fonts, Palette, PickerAction};
+
+const R_ATM: f64 = 0.082_057_366;
+const TOAST_TTL: Duration = Duration::from_millis(3500);
+
+const SHOWCASE_EXAMPLES: &[(&str, &str, &str)] = &[
+    ("Thermite", "Termit", "Fe2O3(s) + Al(s) -> Fe(s) + Al2O3(s)"),
+    (
+        "Redox MnO4-",
+        "Redox MnO4-",
+        "MnO4^-(aq) + Fe^2+(aq) + H^+(aq) -> Mn^2+(aq) + Fe^3+(aq) + H2O(l)",
+    ),
+    (
+        "Cr2O7^2- + I-",
+        "Cr2O7^2- + I-",
+        "Cr2O7^2-(aq) + I^-(aq) + H^+(aq) -> Cr^3+(aq) + I2(s) + H2O(l)",
+    ),
+    ("Propane", "Propan", "C3H8(g) + O2(g) -> CO2(g) + H2O(l)"),
+    ("Haber", "Haber", "N2(g) + H2(g) <=> NH3(g)"),
+    (
+        "Golden Rain",
+        "Ploaie de aur",
+        "Pb(NO3)2(aq) + KI(aq) -> PbI2(s) + KNO3(aq)",
+    ),
+    (
+        "Baking Soda",
+        "Bicarbonat",
+        "NaHCO3(s) + CH3COOH(aq) -> CH3COONa(aq) + H2O(l) + CO2(g)",
+    ),
+    (
+        "Half-Rxn",
+        "Semireacție",
+        "MnO4^-(aq) + H^+(aq) + e^- -> Mn^2+(aq) + H2O(l)",
+    ),
+];
+
+const ANALYZER_PRESETS: &[&str] = &[
+    "H2SO4",
+    "C6H12O6",
+    "CuSO4.5H2O",
+    "K4[Fe(CN)6].3H2O",
+    "Ca5(PO4)3OH",
+];
+
+const SELECTABLE_PHASES: &[Phase] = &[Phase::Solid, Phase::Liquid, Phase::Gas, Phase::Aqueous];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Calculator,
+    PeriodicTable,
+    Library,
+    Reactions,
+    Tools,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CalcMode {
+    MixReactants,
+    CustomEquation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChartUnit {
+    Moles,
+    Grams,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DilutionField {
+    C1,
+    V1,
+    C2,
+    V2,
+}
+
+impl DilutionField {
+    const ALL: &'static [Self] = &[Self::C1, Self::V1, Self::C2, Self::V2];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::C1 => "C1 (M)",
+            Self::V1 => "V1 (mL)",
+            Self::C2 => "C2 (M)",
+            Self::V2 => "V2 (mL)",
+        }
+    }
+
+    fn short(self) -> &'static str {
+        match self {
+            Self::C1 => "C1",
+            Self::V1 => "V1",
+            Self::C2 => "C2",
+            Self::V2 => "V2",
+        }
+    }
+}
+
+struct CachedReaction {
+    balanced: Option<BalancedEquation>,
+    search_blob: String,
+    participant_canon: Vec<String>,
+}
+
+static REACTION_CACHE: OnceLock<Vec<CachedReaction>> = OnceLock::new();
+
+fn reaction_cache() -> &'static [CachedReaction] {
+    REACTION_CACHE.get_or_init(|| {
+        reactions::REACTIONS
+            .iter()
+            .map(|rxn| {
+                let balanced =
+                    engine::balance_species(rxn.reactants, rxn.products, rxn.reversible).ok();
+                let (ro_name, ro_cond, ro_obs) = i18n::reaction_ro_raw(rxn.id).unwrap_or(("", "", ""));
+                let mut blob = format!(
+                    "{} {} {} {} {} {} {} {} {} {}",
+                    rxn.id,
+                    rxn.name,
+                    rxn.category.label(),
+                    Lang::Ro.reaction_cat(rxn.category),
+                    rxn.conditions,
+                    rxn.observations,
+                    ro_name,
+                    ro_cond,
+                    ro_obs,
+                    rxn.id
+                );
+                let mut participant_canon =
+                    Vec::with_capacity(rxn.reactants.len() + rxn.products.len());
+                for (f, _) in rxn.reactants.iter().chain(rxn.products.iter()) {
+                    let canon = engine::canonical_formula(f);
+                    blob.push(' ');
+                    blob.push_str(f);
+                    blob.push(' ');
+                    blob.push_str(&canon);
+                    participant_canon.push(canon.to_ascii_lowercase());
+                }
+                CachedReaction {
+                    balanced,
+                    search_blob: i18n::fold_diacritics(&blob),
+                    participant_canon,
+                }
+            })
+            .collect()
+    })
+}
+
+pub struct ChimSimApp {
+    tab: Tab,
+    mode: CalcMode,
+    lang: Lang,
+    dark_mode: bool,
+    applied_dark_mode: Option<bool>,
+    show_lib_sidebar: bool,
+    show_ptable_drawer: bool,
+
+    temp_c: f64,
+    pressure_atm: f64,
+    yield_pct: f64,
+
+    inputs: Vec<ReactantInput>,
+    remembered_inputs: HashMap<String, ReactantInput>,
+    quick_reactant: String,
+    custom_eq: String,
+    custom_eq_edited: bool,
+
+    matches: ReactionMatches,
+    selected_reaction_id: Option<&'static str>,
+    active_reaction: Option<&'static ReactionDef>,
+    active_spectators: Vec<String>,
+    active_hydrated_note: Option<String>,
+    balanced: Option<BalancedEquation>,
+    balance_error: Option<String>,
+    experiment: Option<ExperimentResult>,
+    chart_unit: ChartUnit,
+
+    ptable: PTableState,
+    library: LibraryState,
+
+    rxn_search: String,
+    rxn_category: Option<ReactionCategory>,
+    rxn_filtered: Vec<usize>,
+    rxn_filter_key: (String, Option<ReactionCategory>),
+    rxn_filter_ready: bool,
+
+    analyzer_formula: String,
+    prep_formula: String,
+    prep_molarity: f64,
+    prep_volume_ml: f64,
+    dil_unknown: DilutionField,
+    dil_c1: f64,
+    dil_v1: f64,
+    dil_c2: f64,
+    dil_v2: f64,
+    emp_rows: Vec<(String, f64)>,
+    emp_use_mm: bool,
+    emp_mm_hint: f64,
+
+    llm: LlmManager,
+    show_ai_panel: bool,
+    show_ai_settings: bool,
+    custom_gguf_buf: String,
+
+    toast: Option<(String, Instant)>,
+}
+
+impl ChimSimApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_fonts(&cc.egui_ctx);
+        let pal = Palette::dark();
+        pal.apply(&cc.egui_ctx);
+
+        let hcl_id = substances::all()
+            .iter()
+            .find(|s| {
+                s.canonical == "HCl"
+                    && s.phase == Phase::Aqueous
+                    && s.molarity.is_some_and(|m| (m - 2.0).abs() < 0.05)
+            })
+            .map(|s| s.id.to_owned());
+
+        let caco3_id =
+            substances::best_by_formula("CaCO3", Some(Phase::Solid)).map(|s| s.id.to_owned());
+
+        let inputs = vec![
+            ReactantInput {
+                formula: "HCl".to_owned(),
+                label: "2.0 M Hydrochloric Acid".to_owned(),
+                substance_id: hcl_id,
+                phase: Phase::Aqueous,
+                amount: 100.0,
+                unit: QuantityUnit::Milliliters,
+                molarity: Some(2.0),
+            },
+            ReactantInput {
+                formula: "CaCO3".to_owned(),
+                label: "Calcium Carbonate".to_owned(),
+                substance_id: caco3_id,
+                phase: Phase::Solid,
+                amount: 6.0,
+                unit: QuantityUnit::Grams,
+                molarity: None,
+            },
+        ];
+
+        let mut app = Self {
+            tab: Tab::Calculator,
+            mode: CalcMode::MixReactants,
+            lang: Lang::En,
+            dark_mode: true,
+            applied_dark_mode: Some(true),
+            show_lib_sidebar: true,
+            show_ptable_drawer: false,
+
+            temp_c: 25.0,
+            pressure_atm: 1.0,
+            yield_pct: 100.0,
+
+            inputs,
+            remembered_inputs: HashMap::new(),
+            quick_reactant: String::new(),
+            custom_eq: "2 HCl(aq) + CaCO3(s) -> CaCl2(aq) + H2O(l) + CO2(g)".to_owned(),
+            custom_eq_edited: false,
+
+            matches: ReactionMatches {
+                exact: Vec::new(),
+                subset: Vec::new(),
+                suggestions: Vec::new(),
+            },
+            selected_reaction_id: None,
+            active_reaction: None,
+            active_spectators: Vec::new(),
+            active_hydrated_note: None,
+            balanced: None,
+            balance_error: None,
+            experiment: None,
+            chart_unit: ChartUnit::Moles,
+
+            ptable: PTableState::default(),
+            library: LibraryState::default(),
+
+            rxn_search: String::new(),
+            rxn_category: None,
+            rxn_filtered: Vec::new(),
+            rxn_filter_key: (String::new(), None),
+            rxn_filter_ready: false,
+
+            analyzer_formula: "CuSO4.5H2O".to_owned(),
+            prep_formula: "NaCl".to_owned(),
+            prep_molarity: 1.0,
+            prep_volume_ml: 250.0,
+            dil_unknown: DilutionField::V1,
+            dil_c1: 6.0,
+            dil_v1: 50.0,
+            dil_c2: 0.5,
+            dil_v2: 250.0,
+            emp_rows: vec![
+                ("C".to_owned(), 40.0),
+                ("H".to_owned(), 6.71),
+                ("O".to_owned(), 53.29),
+            ],
+            emp_use_mm: true,
+            emp_mm_hint: 180.16,
+
+            llm: LlmManager::new(),
+            show_ai_panel: false,
+            show_ai_settings: false,
+            custom_gguf_buf: String::new(),
+
+            toast: None,
+        };
+
+        for inp in &app.inputs {
+            app.remembered_inputs
+                .insert(engine::canonical_formula(&inp.formula), inp.clone());
+        }
+        app.recompute();
+        app
+    }
+
+    fn palette(&self) -> Palette {
+        if self.dark_mode {
+            Palette::dark()
+        } else {
+            Palette::light()
+        }
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn remember_current_inputs(&mut self) {
+        for inp in &self.inputs {
+            let key = engine::canonical_formula(&inp.formula);
+            if !key.is_empty() {
+                self.remembered_inputs.insert(key, inp.clone());
+            }
+        }
+    }
+
+    fn recompute(&mut self) {
+        self.remember_current_inputs();
+        self.active_reaction = None;
+        self.active_spectators.clear();
+        self.active_hydrated_note = None;
+        self.balanced = None;
+        self.balance_error = None;
+        self.experiment = None;
+
+        match self.mode {
+            CalcMode::MixReactants => {
+                let formulas: Vec<String> = self.inputs.iter().map(|i| i.formula.clone()).collect();
+                self.matches = engine::match_reactions(&formulas);
+
+                let chosen: Option<ReactionMatch> = if let Some(sel_id) = self.selected_reaction_id
+                {
+                    self.matches
+                        .exact
+                        .iter()
+                        .chain(self.matches.subset.iter())
+                        .find(|m| m.reaction.id == sel_id)
+                        .cloned()
+                } else {
+                    None
+                }
+                .or_else(|| self.matches.exact.first().cloned())
+                .or_else(|| self.matches.subset.first().cloned());
+
+                if let Some(m) = chosen {
+                    self.selected_reaction_id = Some(m.reaction.id);
+                    self.active_reaction = Some(m.reaction);
+                    self.active_spectators = m.spectators;
+                    self.active_hydrated_note = m.hydrated_note;
+                    let fallback_dh = m.reaction.dh_kj_mol;
+                    let eq = m.balanced;
+                    let exp = engine::calculate_experiment(&ExperimentRequest {
+                        balanced: eq.clone(),
+                        inputs: self.inputs.clone(),
+                        temp_c: self.temp_c,
+                        pressure_atm: self.pressure_atm,
+                        yield_pct: self.yield_pct,
+                        fallback_dh_kj_mol: fallback_dh,
+                    });
+                    self.balanced = Some(eq);
+                    self.experiment = Some(exp);
+                } else {
+                    self.selected_reaction_id = None;
+                }
+            }
+            CalcMode::CustomEquation => {
+                let trimmed = self.custom_eq.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                match engine::balance_equation_str(trimmed) {
+                    Ok(eq) => {
+                        self.sync_inputs_from_equation(&eq);
+                        let matched_def = find_matching_curated(&eq);
+                        let fallback_dh = matched_def.and_then(|r| r.dh_kj_mol);
+                        self.active_reaction = matched_def;
+                        let exp = engine::calculate_experiment(&ExperimentRequest {
+                            balanced: eq.clone(),
+                            inputs: self.inputs.clone(),
+                            temp_c: self.temp_c,
+                            pressure_atm: self.pressure_atm,
+                            yield_pct: self.yield_pct,
+                            fallback_dh_kj_mol: fallback_dh,
+                        });
+                        self.balanced = Some(eq);
+                        self.experiment = Some(exp);
+                    }
+                    Err(err) => {
+                        self.balance_error = Some(err);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_inputs_from_equation(&mut self, eq: &BalancedEquation) {
+        let mut synced = Vec::with_capacity(eq.reactants.len());
+        for term in &eq.reactants {
+            let canon = engine::canonical_formula(&term.formula);
+            if let Some(existing) = self.remembered_inputs.get(&canon) {
+                let mut cloned = existing.clone();
+                if term.phase != Phase::Unknown && cloned.phase == Phase::Unknown {
+                    cloned.phase = term.phase;
+                }
+                synced.push(cloned);
+            } else {
+                let phase = if term.phase == Phase::Unknown {
+                    infer_phase(&canon)
+                } else {
+                    term.phase
+                };
+                synced.push(default_reactant_input(&term.formula, None, None, phase, None));
+            }
+        }
+        self.inputs = synced;
+    }
+
+    fn load_curated_reaction(&mut self, rxn: &'static ReactionDef) {
+        self.inputs = rxn
+            .reactants
+            .iter()
+            .map(|(formula, phase_code)| {
+                let phase = if phase_code.is_empty() {
+                    infer_phase(formula)
+                } else {
+                    Phase::from_code(phase_code)
+                };
+                default_reactant_input(formula, None, None, phase, None)
+            })
+            .collect();
+        for inp in &self.inputs {
+            self.remembered_inputs
+                .insert(engine::canonical_formula(&inp.formula), inp.clone());
+        }
+        self.mode = CalcMode::MixReactants;
+        self.selected_reaction_id = Some(rxn.id);
+        self.tab = Tab::Calculator;
+        self.recompute();
+
+        if self.active_reaction.map(|r| r.id) != Some(rxn.id) {
+            let eq_text = engine::balance_species(rxn.reactants, rxn.products, rxn.reversible)
+                .map(|eq| eq.format_plain(true))
+                .unwrap_or_else(|_| format_def_plain(rxn));
+            self.custom_eq = eq_text;
+            self.custom_eq_edited = true;
+            self.mode = CalcMode::CustomEquation;
+            self.recompute();
+            self.active_reaction = Some(rxn);
+        }
+        self.set_toast(format!(
+            "{} {}",
+            self.lang.pick("Loaded", "Încărcat"),
+            self.lang.reaction_name(rxn)
+        ));
+    }
+
+    fn add_quick_reactant_text(&mut self) {
+        let raw = self.quick_reactant.trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        match engine::parse_formula(&raw) {
+            Ok(parsed) => {
+                let phase = parsed.phase.unwrap_or_else(|| infer_phase(&parsed.canonical));
+                let lookup = substances::best_by_formula(&parsed.canonical, Some(phase));
+                let label = lookup
+                    .map(|s| s.name.to_owned())
+                    .unwrap_or_else(|| parsed.canonical.clone());
+                let substance_id = lookup.map(|s| s.id.to_owned());
+                let molarity = if phase == Phase::Aqueous && !is_ionic(&parsed.canonical) {
+                    Some(1.0)
+                } else {
+                    None
+                };
+                self.quick_reactant.clear();
+                self.handle_picker_action(PickerAction::AddReactant {
+                    formula: parsed.canonical,
+                    label,
+                    substance_id,
+                    phase,
+                    molarity,
+                });
+            }
+            Err(err) => {
+                self.set_toast(format!(
+                    "{}: {}",
+                    self.lang.pick("Invalid formula", "Formulă invalidă"),
+                    self.lang.engine_msg(&err)
+                ));
+            }
+        }
+    }
+
+    fn handle_picker_action(&mut self, action: PickerAction) {
+        match action {
+            PickerAction::AddReactant {
+                formula,
+                label,
+                substance_id,
+                phase,
+                molarity,
+            } => {
+                let canon = engine::canonical_formula(&formula);
+                if canon.is_empty() {
+                    return;
+                }
+                match self.mode {
+                    CalcMode::MixReactants => {
+                        if let Some(existing) = self
+                            .inputs
+                            .iter_mut()
+                            .find(|i| engine::canonical_formula(&i.formula) == canon)
+                        {
+                            let concentration_changed = molarity.is_some_and(|m| {
+                                existing.molarity.is_none_or(|em| (em - m).abs() > 1e-6)
+                            });
+                            if concentration_changed || (existing.phase != phase && phase != Phase::Unknown) {
+                                existing.label = label;
+                                existing.substance_id = substance_id;
+                                if phase != Phase::Unknown {
+                                    existing.phase = phase;
+                                }
+                                if let Some(m) = molarity {
+                                    existing.molarity = Some(m);
+                                    if matches!(existing.unit, QuantityUnit::Grams) {
+                                        existing.unit = QuantityUnit::Milliliters;
+                                        existing.amount = 100.0;
+                                    }
+                                    let msg = match self.lang {
+                                        Lang::En => format!("Updated {canon} to {m:.2} M"),
+                                        Lang::Ro => format!("Actualizat {canon} la {m:.2} M"),
+                                    };
+                                    self.set_toast(msg);
+                                } else {
+                                    let phase_code = existing.phase.code();
+                                    self.set_toast(format!(
+                                        "{} {canon} ({phase_code})",
+                                        self.lang.pick("Updated", "Actualizat")
+                                    ));
+                                }
+                                self.recompute();
+                            } else {
+                                let msg = match self.lang {
+                                    Lang::En => format!("{canon} is already in reactants"),
+                                    Lang::Ro => format!("{canon} este deja în reactanți"),
+                                };
+                                self.set_toast(msg);
+                            }
+                        } else {
+                            let resolved_phase = if phase == Phase::Unknown {
+                                infer_phase(&canon)
+                            } else {
+                                phase
+                            };
+                            let item = default_reactant_input(
+                                &canon,
+                                Some(label),
+                                substance_id,
+                                resolved_phase,
+                                molarity,
+                            );
+                            let note = match self.lang {
+                                Lang::En => format!(
+                                    "Added {} to reactants ({} {})",
+                                    item.formula,
+                                    format_compact(item.amount),
+                                    item.unit.label()
+                                ),
+                                Lang::Ro => format!(
+                                    "Adăugat {} la reactanți ({} {})",
+                                    item.formula,
+                                    format_compact(item.amount),
+                                    item.unit.label()
+                                ),
+                            };
+                            self.inputs.push(item);
+                            self.recompute();
+                            self.set_toast(note);
+                        }
+                    }
+                    CalcMode::CustomEquation => {
+                        let term = format_term_with_phase(&canon, phase);
+                        if append_equation_term(&mut self.custom_eq, &term, false) {
+                            self.custom_eq_edited = true;
+                            self.recompute();
+                            let msg = match self.lang {
+                                Lang::En => format!("Added {canon} to reactants"),
+                                Lang::Ro => format!("Adăugat {canon} la reactanți"),
+                            };
+                            self.set_toast(msg);
+                        } else {
+                            let msg = match self.lang {
+                                Lang::En => format!("{canon} is already on the reactant side"),
+                                Lang::Ro => format!("{canon} este deja în partea reactanților"),
+                            };
+                            self.set_toast(msg);
+                        }
+                    }
+                }
+            }
+            PickerAction::AddProduct { formula, phase } => {
+                let canon = engine::canonical_formula(&formula);
+                if canon.is_empty() {
+                    return;
+                }
+                if self.mode == CalcMode::MixReactants {
+                    self.seed_custom_from_mix();
+                    self.mode = CalcMode::CustomEquation;
+                }
+                let resolved_phase = if phase == Phase::Unknown {
+                    infer_phase(&canon)
+                } else {
+                    phase
+                };
+                let term = format_term_with_phase(&canon, resolved_phase);
+                if append_equation_term(&mut self.custom_eq, &term, true) {
+                    self.custom_eq_edited = true;
+                    self.recompute();
+                    let msg = match self.lang {
+                        Lang::En => format!("Added {canon} to products"),
+                        Lang::Ro => format!("Adăugat {canon} la produși"),
+                    };
+                    self.set_toast(msg);
+                } else {
+                    let msg = match self.lang {
+                        Lang::En => format!("{canon} is already on the product side"),
+                        Lang::Ro => format!("{canon} este deja în partea produșilor"),
+                    };
+                    self.set_toast(msg);
+                }
+            }
+            PickerAction::SendToPrep { formula, molarity } => {
+                let canon = engine::canonical_formula(&formula);
+                self.prep_formula = canon.clone();
+                if let Some(m) = molarity.filter(|m| m.is_finite() && *m > 0.0) {
+                    self.prep_molarity = m;
+                }
+                self.tab = Tab::Tools;
+                let msg = match self.lang {
+                    Lang::En => format!("Loaded {canon} in Solution Prep"),
+                    Lang::Ro => format!("Încărcat {canon} în Preparare soluție"),
+                };
+                self.set_toast(msg);
+            }
+            PickerAction::SendToAnalyzer { formula } => {
+                let canon = engine::canonical_formula(&formula);
+                self.analyzer_formula = canon.clone();
+                self.tab = Tab::Tools;
+                let msg = match self.lang {
+                    Lang::En => format!("Loaded {canon} in Molar Mass Analyzer"),
+                    Lang::Ro => format!("Încărcat {canon} în Analizator masă molară"),
+                };
+                self.set_toast(msg);
+            }
+            PickerAction::FilterReactions { formula } => {
+                let canon = engine::canonical_formula(&formula);
+                self.rxn_search = canon.clone();
+                self.rxn_category = None;
+                self.rxn_filter_ready = false;
+                self.tab = Tab::Reactions;
+                let msg = match self.lang {
+                    Lang::En => format!("Filtered reactions for {canon}"),
+                    Lang::Ro => format!("Reacții filtrate pentru {canon}"),
+                };
+                self.set_toast(msg);
+            }
+            PickerAction::InsertSymbol(sym) => match self.mode {
+                CalcMode::CustomEquation => {
+                    self.custom_eq.push_str(&sym);
+                    self.custom_eq_edited = true;
+                    self.recompute();
+                    self.set_toast(format!("{} {sym}", self.lang.pick("Inserted", "Inserat")));
+                }
+                CalcMode::MixReactants => {
+                    self.quick_reactant.push_str(&sym);
+                    self.set_toast(format!("{} {sym}", self.lang.pick("Inserted", "Inserat")));
+                }
+            },
+        }
+    }
+
+    fn seed_custom_from_mix(&mut self) {
+        if let Some(eq) = &self.balanced {
+            self.custom_eq = eq.format_plain(true);
+        } else {
+            let lhs: Vec<String> = self
+                .inputs
+                .iter()
+                .map(|i| format_term_with_phase(&i.formula, i.phase))
+                .collect();
+            self.custom_eq = if lhs.is_empty() {
+                String::new()
+            } else {
+                format!("{} -> ", lhs.join(" + "))
+            };
+        }
+        self.custom_eq_edited = true;
+    }
+
+    fn add_prepared_solution(&mut self, prep: &SolutionPrepResult) {
+        let canon = engine::canonical_formula(&prep.formula);
+        let entry = ReactantInput {
+            formula: canon.clone(),
+            label: format!("{:.2} M {} (prep)", prep.target_molarity, canon),
+            substance_id: None,
+            phase: Phase::Aqueous,
+            amount: prep.target_volume_ml,
+            unit: QuantityUnit::Milliliters,
+            molarity: Some(prep.target_molarity),
+        };
+        if let Some(slot) = self
+            .inputs
+            .iter_mut()
+            .find(|i| engine::canonical_formula(&i.formula) == canon)
+        {
+            *slot = entry;
+        } else {
+            self.inputs.push(entry);
+        }
+        if self.mode == CalcMode::CustomEquation {
+            let term = format_term_with_phase(&canon, Phase::Aqueous);
+            append_equation_term(&mut self.custom_eq, &term, false);
+        }
+        self.tab = Tab::Calculator;
+        self.recompute();
+        let msg = match self.lang {
+            Lang::En => format!(
+                "Added {} mL of {:.2} M {} to Calculator",
+                format_compact(prep.target_volume_ml),
+                prep.target_molarity,
+                canon
+            ),
+            Lang::Ro => format!(
+                "Adăugat {} mL de {:.2} M {} în Calculator",
+                format_compact(prep.target_volume_ml),
+                prep.target_molarity,
+                canon
+            ),
+        };
+        self.set_toast(msg);
+    }
+
+    fn ensure_rxn_filter(&mut self) {
+        let key = (self.rxn_search.clone(), self.rxn_category);
+        if self.rxn_filter_ready && self.rxn_filter_key == key {
+            return;
+        }
+        let cache = reaction_cache();
+        let trimmed = i18n::fold_diacritics(self.rxn_search.trim());
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let mut exact_hits = Vec::new();
+        let mut other_hits = Vec::new();
+
+        for (idx, rxn) in reactions::REACTIONS.iter().enumerate() {
+            if let Some(cat) = self.rxn_category {
+                if rxn.category != cat {
+                    continue;
+                }
+            }
+            let entry = &cache[idx];
+            if tokens.iter().all(|tok| entry.search_blob.contains(tok)) {
+                if tokens.len() == 1 && entry.participant_canon.iter().any(|p| p == tokens[0]) {
+                    exact_hits.push(idx);
+                } else {
+                    other_hits.push(idx);
+                }
+            }
+        }
+        exact_hits.extend(other_hits);
+        self.rxn_filtered = exact_hits;
+        self.rxn_filter_key = key;
+        self.rxn_filter_ready = true;
+    }
+
+    fn draw_top_bar(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let sub_count = substances::all().len();
+        let rxn_count = reactions::REACTIONS.len();
+        let mut cond_changed = false;
+
+        let frame = Frame {
+            fill: pal.panel,
+            stroke: Stroke::NONE,
+            inner_margin: Margin::symmetric(10, 6),
+            ..Default::default()
+        };
+
+        let resp = egui::TopBottomPanel::top("top_bar")
+            .exact_height(38.0)
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.horizontal_centered(|ui| {
+                    // Compact flat emblem
+                    let (emblem_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(emblem_rect, CornerRadius::same(3), pal.accent);
+                    ui.painter().text(
+                        emblem_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Cs",
+                        FontId::new(11.5, FontFamily::Proportional),
+                        Color32::WHITE,
+                    );
+
+                    ui.label(
+                        RichText::new("ChimSim")
+                            .size(14.5)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    badge(
+                        ui,
+                        self.lang.pick("2D CALC", "CALC 2D"),
+                        pal.muted,
+                        pal.panel_alt,
+                    );
+
+                    draw_vsep(ui, pal.border, 18.0);
+
+                    let lang = self.lang;
+                    let lib_label = format!("{} ({sub_count})", lang.pick("Library", "Bibliotecă"));
+                    let rxn_label = format!("{} ({rxn_count})", lang.pick("Reactions", "Reacții"));
+                    for (tab, label) in [
+                        (Tab::Calculator, "Calculator"),
+                        (Tab::PeriodicTable, lang.pick("Periodic Table", "Tabel periodic")),
+                        (Tab::Library, lib_label.as_str()),
+                        (Tab::Reactions, rxn_label.as_str()),
+                        (Tab::Tools, lang.pick("Tools", "Unelte")),
+                    ] {
+                        let active = self.tab == tab;
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(12.2)
+                                .color(if active { pal.accent } else { pal.text }),
+                        )
+                        .fill(if active {
+                            pal.accent_soft
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(if active {
+                            Stroke::new(1.0_f32, pal.accent)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .corner_radius(CornerRadius::same(3))
+                        .min_size(Vec2::new(0.0, 24.0));
+                        if ui.add(btn).clicked() {
+                            self.tab = tab;
+                        }
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+
+                        let theme_label = if self.dark_mode {
+                            lang.pick("Light", "Deschis")
+                        } else {
+                            lang.pick("Dark", "Închis")
+                        };
+                        let theme_btn = egui::Button::new(
+                            RichText::new(theme_label).size(11.5).color(pal.text),
+                        )
+                        .fill(pal.panel_alt)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(3))
+                        .min_size(Vec2::new(46.0, 24.0));
+                        if ui
+                            .add(theme_btn)
+                            .on_hover_text(lang.pick("Toggle Dark / Light theme", "Schimbă tema Închis / Deschis"))
+                            .clicked()
+                        {
+                            self.dark_mode = !self.dark_mode;
+                        }
+
+                        let lang_btn = egui::Button::new(
+                            RichText::new(lang.code()).size(11.2).strong().color(pal.text),
+                        )
+                        .fill(pal.panel_alt)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(3))
+                        .min_size(Vec2::new(32.0, 24.0));
+                        if ui
+                            .add(lang_btn)
+                            .on_hover_text(lang.pick("Switch language to Romanian (RO)", "Schimbă limba în engleză (EN)"))
+                            .clicked()
+                        {
+                            self.lang = self.lang.toggle();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                                self.lang
+                                    .pick(
+                                        "ChimSim - 2D Chemistry Equation Calculator",
+                                        "ChimSim - Calculator 2D de ecuații chimice",
+                                    )
+                                    .to_owned(),
+                            ));
+                        }
+
+                        if self.tab == Tab::Calculator {
+                            let pt_btn = egui::Button::new(
+                                RichText::new(lang.pick("P-Table", "Tabel P.")).size(11.5).color(
+                                    if self.show_ptable_drawer {
+                                        Color32::WHITE
+                                    } else {
+                                        pal.accent
+                                    },
+                                ),
+                            )
+                            .fill(if self.show_ptable_drawer {
+                                pal.accent
+                            } else {
+                                pal.accent_soft
+                            })
+                            .stroke(Stroke::new(1.0_f32, pal.accent))
+                            .corner_radius(CornerRadius::same(3))
+                            .min_size(Vec2::new(56.0, 24.0));
+                            if ui
+                                .add(pt_btn)
+                                .on_hover_text(lang.pick(
+                                    "Show / hide bottom Periodic Table drawer",
+                                    "Afișează / ascunde sertarul Tabel periodic",
+                                ))
+                                .clicked()
+                            {
+                                self.show_ptable_drawer = !self.show_ptable_drawer;
+                            }
+
+                            let lib_btn = egui::Button::new(
+                                RichText::new(lang.pick("Library", "Biblio.")).size(11.5).color(
+                                    if self.show_lib_sidebar {
+                                        pal.accent
+                                    } else {
+                                        pal.text
+                                    },
+                                ),
+                            )
+                            .fill(if self.show_lib_sidebar {
+                                pal.accent_soft
+                            } else {
+                                pal.panel_alt
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if self.show_lib_sidebar {
+                                    pal.accent
+                                } else {
+                                    pal.border
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(3))
+                            .min_size(Vec2::new(52.0, 24.0));
+                            if ui
+                                .add(lib_btn)
+                                .on_hover_text(lang.pick(
+                                    "Show / hide left Substance Library sidebar",
+                                    "Afișează / ascunde panoul Bibliotecă de substanțe",
+                                ))
+                                .clicked()
+                            {
+                                self.show_lib_sidebar = !self.show_lib_sidebar;
+                            }
+
+                            draw_vsep(ui, pal.border, 18.0);
+                        }
+
+                        if ui
+                            .add_sized(
+                                [50.0, 22.0],
+                                egui::DragValue::new(&mut self.yield_pct)
+                                    .range(0.0..=100.0)
+                                    .speed(0.5)
+                                    .max_decimals(1)
+                                    .suffix("%"),
+                            )
+                            .changed()
+                        {
+                            cond_changed = true;
+                        }
+                        ui.label(RichText::new(lang.pick("Yield:", "Rand.:")).size(11.2).color(pal.muted));
+
+                        if ui
+                            .add_sized(
+                                [62.0, 22.0],
+                                egui::DragValue::new(&mut self.pressure_atm)
+                                    .range(0.05..=200.0)
+                                    .speed(0.05)
+                                    .max_decimals(2)
+                                    .suffix(" atm"),
+                            )
+                            .changed()
+                        {
+                            cond_changed = true;
+                        }
+                        ui.label(RichText::new("P:").size(11.2).color(pal.muted));
+
+                        if ui
+                            .add_sized(
+                                [64.0, 22.0],
+                                egui::DragValue::new(&mut self.temp_c)
+                                    .range(-200.0..=3000.0)
+                                    .speed(0.5)
+                                    .max_decimals(1)
+                                    .suffix(" °C"),
+                            )
+                            .changed()
+                        {
+                            cond_changed = true;
+                        }
+                        ui.label(RichText::new("T:").size(11.2).color(pal.muted));
+                    });
+                });
+            });
+
+        // Bottom hairline divider
+        let r = resp.response.rect;
+        ctx.layer_painter(resp.response.layer_id).hline(
+            r.x_range(),
+            r.bottom() - 0.5,
+            Stroke::new(1.0_f32, pal.border),
+        );
+
+        if cond_changed {
+            self.recompute();
+        }
+    }
+
+    fn draw_status_bar(&mut self, ctx: &egui::Context, pal: &Palette) {
+        if let Some((_, created)) = &self.toast {
+            let elapsed = created.elapsed();
+            if elapsed >= TOAST_TTL {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(TOAST_TTL - elapsed);
+            }
+        }
+
+        let frame = Frame {
+            fill: pal.panel,
+            stroke: Stroke::NONE,
+            inner_margin: Margin::symmetric(10, 2),
+            ..Default::default()
+        };
+
+        let resp = egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(22.0)
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let lang = self.lang;
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}  |  {} {}  |  {} {}  |  {:.1} °C, {:.2} atm",
+                            elements::ELEMENTS.len(),
+                            lang.pick("elements", "elemente"),
+                            substances::all().len(),
+                            lang.pick("substances & solutions", "substanțe și soluții"),
+                            reactions::REACTIONS.len(),
+                            lang.pick("reactions", "reacții"),
+                            self.temp_c,
+                            self.pressure_atm
+                        ))
+                        .size(10.8)
+                        .family(FontFamily::Monospace)
+                        .color(pal.muted),
+                    );
+                    if let Some((msg, _)) = &self.toast {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(msg).size(11.0).color(pal.accent));
+                        });
+                    }
+                });
+            });
+
+        let r = resp.response.rect;
+        ctx.layer_painter(resp.response.layer_id).hline(
+            r.x_range(),
+            r.top() + 0.5,
+            Stroke::new(1.0_f32, pal.border),
+        );
+    }
+
+    fn draw_calculator(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
+        ScrollArea::vertical()
+            .id_salt("calc_main_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                // 1. Mode & quick action bar
+                self.draw_mode_header(ui, pal);
+
+                // 2. Match / suggestion bar (Mix mode) or example chips (Custom mode)
+                match self.mode {
+                    CalcMode::MixReactants => self.draw_match_bar(ui, pal),
+                    CalcMode::CustomEquation => self.draw_custom_equation_editor(ui, pal),
+                }
+
+                // 3. Balanced Equation Card (or error banner) + optional local 0.5B AI explanation
+                self.draw_equation_card(ui, ctx, pal);
+                if self.show_ai_panel || self.llm.is_busy() || !self.llm.output().is_empty() {
+                    self.draw_ai_card(ui, ctx, pal);
+                }
+
+                // 4. Reactant Quantities Editor Card
+                self.draw_reactants_card(ui, pal);
+
+                // 5-8. Experiment readouts, warnings, stoichiometry table, and 2D diagrams
+                if let Some(result) = self.experiment.clone() {
+                    self.draw_kpi_strip(ui, pal, &result);
+                    if !result.warnings.is_empty() {
+                        draw_warnings_card(ui, pal, &result.warnings, self.lang);
+                    }
+                    self.draw_stoich_table_card(ui, pal, &result);
+                    self.draw_diagrams_row(ui, pal, &result);
+                }
+            });
+    }
+
+    fn draw_mode_header(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.lang;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (mode, label) in [
+                (CalcMode::MixReactants, lang.pick("Mix Reactants", "Combină reactanți")),
+                (CalcMode::CustomEquation, lang.pick("Custom Equation", "Ecuație liberă")),
+            ] {
+                let active = self.mode == mode;
+                let btn = egui::Button::new(
+                    RichText::new(label)
+                        .size(12.0)
+                        .color(if active { Color32::WHITE } else { pal.text }),
+                )
+                .fill(if active { pal.accent } else { pal.panel })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if active { pal.accent } else { pal.border },
+                ))
+                .corner_radius(CornerRadius::same(3))
+                .min_size(Vec2::new(0.0, 24.0));
+                if ui.add(btn).clicked() && self.mode != mode {
+                    if mode == CalcMode::CustomEquation && !self.custom_eq_edited {
+                        self.seed_custom_from_mix();
+                    }
+                    self.mode = mode;
+                    self.recompute();
+                }
+            }
+
+            let clear_btn = flat_button(lang.pick("Clear", "Golește"), pal.muted, pal.panel, pal.border);
+            if ui.add(clear_btn).clicked() {
+                self.inputs.clear();
+                self.selected_reaction_id = None;
+                if self.mode == CalcMode::CustomEquation {
+                    self.custom_eq.clear();
+                    self.custom_eq_edited = true;
+                }
+                self.recompute();
+                self.set_toast(lang.pick("Cleared workspace", "Spațiul de lucru a fost golit"));
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let drawer_label = if self.show_ptable_drawer {
+                    lang.pick("Periodic Table Drawer [Hide]", "Sertar Tabel periodic [Ascunde]")
+                } else {
+                    lang.pick("Periodic Table Drawer [Show]", "Sertar Tabel periodic [Afișează]")
+                };
+                let pt_toggle = flat_button(
+                    drawer_label,
+                    pal.accent,
+                    pal.accent_soft,
+                    pal.accent,
+                );
+                if ui.add(pt_toggle).clicked() {
+                    self.show_ptable_drawer = !self.show_ptable_drawer;
+                }
+            });
+        });
+    }
+
+    fn draw_custom_equation_editor(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.lang;
+        let mut changed = false;
+        card_frame(pal, Margin::symmetric(10, 7)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 5.0;
+
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.custom_eq)
+                    .font(FontId::new(15.0, FontFamily::Monospace))
+                    .hint_text(lang.pick(
+                        "e.g. MnO4^-(aq) + Fe^2+(aq) + H^+(aq) -> Mn^2+(aq) + Fe^3+(aq) + H2O(l)",
+                        "ex. MnO4^-(aq) + Fe^2+(aq) + H^+(aq) -> Mn^2+(aq) + Fe^3+(aq) + H2O(l)",
+                    ))
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(8, 5)),
+            );
+            if resp.changed() || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            {
+                self.custom_eq_edited = true;
+                changed = true;
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                ui.label(RichText::new(lang.pick("Examples:", "Exemple:")).size(11.0).color(pal.muted));
+                for (name_en, name_ro, eq_str) in SHOWCASE_EXAMPLES {
+                    let pill = egui::Button::new(
+                        RichText::new(lang.pick(name_en, name_ro)).size(11.0).color(pal.text),
+                    )
+                    .fill(pal.panel_alt)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(2))
+                    .min_size(Vec2::new(0.0, 20.0));
+                    if ui.add(pill).on_hover_text(*eq_str).clicked() {
+                        self.custom_eq = (*eq_str).to_owned();
+                        self.custom_eq_edited = true;
+                        changed = true;
+                    }
+                }
+            });
+        });
+
+        if changed {
+            self.recompute();
+        }
+    }
+
+    fn draw_match_bar(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.lang;
+        let mut pick_reaction_id: Option<&'static str> = None;
+        let mut add_suggestion: Option<String> = None;
+        let mut switch_to_custom = false;
+
+        card_frame(pal, Margin::symmetric(10, 5)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+
+                if self.inputs.is_empty() {
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "Select reactants from the Library sidebar, open the Periodic Table drawer, or enter a formula below.",
+                            "Selectează reactanți din panoul Bibliotecă, deschide Tabelul periodic sau introdu o formulă mai jos.",
+                        ))
+                        .size(11.5)
+                        .color(pal.muted),
+                    );
+                    return;
+                }
+
+                let has_exact = !self.matches.exact.is_empty();
+                let has_subset = !self.matches.subset.is_empty();
+
+                if has_exact {
+                    ui.label(
+                        RichText::new(if self.matches.exact.len() == 1 {
+                            lang.pick("Match:", "Potrivire:")
+                        } else {
+                            lang.pick("Pathways:", "Căi:")
+                        })
+                        .size(11.2)
+                        .strong()
+                        .color(pal.muted),
+                    );
+                    let show_cond = self.matches.exact.len() > 1;
+                    for m in &self.matches.exact {
+                        let active = self.selected_reaction_id == Some(m.reaction.id);
+                        let r_name = lang.reaction_name(m.reaction);
+                        let r_cond = lang.reaction_conditions(m.reaction);
+                        let chip_text = if show_cond && !r_cond.is_empty() {
+                            format!("{r_name} ({r_cond})")
+                        } else {
+                            r_name.to_owned()
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(chip_text)
+                                .size(11.2)
+                                .color(if active { pal.accent } else { pal.text }),
+                        )
+                        .fill(if active {
+                            pal.accent_soft
+                        } else {
+                            pal.panel_alt
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active { pal.accent } else { pal.border },
+                        ))
+                        .corner_radius(CornerRadius::same(2))
+                        .min_size(Vec2::new(0.0, 20.0));
+                        if ui
+                            .add(btn)
+                            .on_hover_text(m.balanced.format_plain(true))
+                            .clicked()
+                        {
+                            pick_reaction_id = Some(m.reaction.id);
+                        }
+                    }
+                }
+
+                if has_subset {
+                    let cap = if has_exact { 2 } else { 5 };
+                    ui.label(RichText::new(lang.pick("Subset:", "Parțial:")).size(11.0).color(pal.muted));
+                    for m in self.matches.subset.iter().take(cap) {
+                        let active = self.selected_reaction_id == Some(m.reaction.id);
+                        let btn = egui::Button::new(
+                            RichText::new(lang.reaction_name(m.reaction))
+                                .size(11.0)
+                                .color(if active { pal.accent } else { pal.text }),
+                        )
+                        .fill(if active {
+                            pal.accent_soft
+                        } else {
+                            pal.panel_alt
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active { pal.accent } else { pal.border },
+                        ))
+                        .corner_radius(CornerRadius::same(2))
+                        .min_size(Vec2::new(0.0, 20.0));
+                        if ui
+                            .add(btn)
+                            .on_hover_text(m.balanced.format_plain(true))
+                            .clicked()
+                        {
+                            pick_reaction_id = Some(m.reaction.id);
+                        }
+                    }
+                }
+
+                if !self.active_spectators.is_empty() {
+                    let spec = format!(
+                        "{}: {}",
+                        lang.pick("Spectators", "Spectatori"),
+                        self.active_spectators.join(", ")
+                    );
+                    badge(ui, &spec, pal.warn, soft_tint(pal.warn, pal.panel, 0.16));
+                }
+
+                if !has_exact && !has_subset {
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "No curated reaction matches this reactant set.",
+                            "Nicio reacție din bază nu corespunde acestor reactanți.",
+                        ))
+                        .size(11.4)
+                        .color(pal.muted),
+                    );
+                    let sw = flat_button(
+                        lang.pick("Switch to Custom Equation", "Treci la Ecuație liberă"),
+                        pal.accent,
+                        pal.accent_soft,
+                        pal.accent,
+                    );
+                    if ui.add(sw).clicked() {
+                        switch_to_custom = true;
+                    }
+                }
+
+                // Collect unique clickable "+ Formula" completion suggestions
+                let mut seen = HashSet::new();
+                let mut suggestions: Vec<(String, String)> = Vec::new();
+                for m in &self.matches.suggestions {
+                    if let Some(first_missing) = m.missing.first() {
+                        let canon = engine::canonical_formula(first_missing);
+                        if !canon.is_empty() && seen.insert(canon.clone()) {
+                            let tip = format!(
+                                "{}: {}",
+                                lang.reaction_name(m.reaction),
+                                m.balanced.format_plain(true)
+                            );
+                            suggestions.push((canon, tip));
+                            if suggestions.len() >= 6 {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if !suggestions.is_empty() {
+                    if has_exact || has_subset {
+                        draw_vsep(ui, pal.border, 15.0);
+                    }
+                    ui.label(RichText::new(lang.pick("Also reacts w/:", "Reacț. și cu:")).size(11.0).color(pal.muted));
+                    for (formula, tip) in suggestions {
+                        let pill = egui::Button::new(
+                            RichText::new(format!("+ {formula}"))
+                                .size(11.0)
+                                .family(FontFamily::Monospace)
+                                .color(pal.ok),
+                        )
+                        .fill(soft_tint(pal.ok, pal.panel, 0.12))
+                        .stroke(Stroke::new(1.0_f32, soft_tint(pal.ok, pal.border, 0.55)))
+                        .corner_radius(CornerRadius::same(2))
+                        .min_size(Vec2::new(0.0, 20.0));
+                        if ui.add(pill).on_hover_text(tip).clicked() {
+                            add_suggestion = Some(formula);
+                        }
+                    }
+                }
+            });
+        });
+
+        if let Some(id) = pick_reaction_id {
+            self.selected_reaction_id = Some(id);
+            self.recompute();
+        }
+        if let Some(formula) = add_suggestion {
+            let phase = infer_phase(&formula);
+            let lookup = substances::best_by_formula(&formula, Some(phase));
+            let label = lookup
+                .map(|s| s.name.to_owned())
+                .unwrap_or_else(|| formula.clone());
+            let molarity = if phase == Phase::Aqueous && !is_ionic(&formula) {
+                Some(1.0)
+            } else {
+                None
+            };
+            self.handle_picker_action(PickerAction::AddReactant {
+                formula,
+                label,
+                substance_id: lookup.map(|s| s.id.to_owned()),
+                phase,
+                molarity,
+            });
+        }
+        if switch_to_custom {
+            self.seed_custom_from_mix();
+            self.mode = CalcMode::CustomEquation;
+            self.recompute();
+        }
+    }
+
+    fn draw_equation_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
+        let lang = self.lang;
+        if let Some(err) = &self.balance_error {
+            let err_frame = Frame {
+                fill: soft_tint(pal.danger, pal.panel, 0.14),
+                stroke: Stroke::new(1.0_f32, pal.danger),
+                corner_radius: CornerRadius::same(3),
+                inner_margin: Margin::symmetric(12, 8),
+                ..Default::default()
+            };
+            err_frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    badge(
+                        ui,
+                        lang.pick("ERROR", "EROARE"),
+                        Color32::WHITE,
+                        pal.danger,
+                    );
+                    ui.label(RichText::new(lang.engine_msg(err)).size(12.2).color(pal.text));
+                });
+            });
+            return;
+        }
+
+        let Some(eq) = self.balanced.clone() else {
+            card_frame(pal, Margin::symmetric(12, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(lang.pick(
+                        "No balanced equation active.",
+                        "Nicio ecuație egalată activă.",
+                    ))
+                    .size(13.0)
+                    .color(pal.muted),
+                );
+            });
+            return;
+        };
+
+        card_frame(pal, Margin::symmetric(12, 7)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 3.0;
+
+            let mut trigger_ai = false;
+            ui.horizontal(|ui| {
+                let btn_reserve = 166.0;
+                let max_eq_w = (ui.available_width() - btn_reserve).max(160.0);
+                let mut job = equation_job(&eq, 20.5, pal, true);
+                job.wrap.max_width = max_eq_w;
+                ui.label(job);
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let copy_btn = flat_button(lang.pick("Copy", "Copiază"), pal.text, pal.panel_alt, pal.border);
+                    if ui
+                        .add(copy_btn)
+                        .on_hover_text(lang.pick("Copy plain balanced equation", "Copiază ecuația egalată"))
+                        .clicked()
+                    {
+                        ctx.copy_text(eq.format_plain(true));
+                        self.set_toast(lang.pick("Copied balanced equation", "Ecuație copiată"));
+                    }
+
+                    let ai_label = if self.show_ai_panel {
+                        lang.pick("AI 0.5B", "AI 0.5B")
+                    } else {
+                        lang.pick("AI Explain", "Explică AI")
+                    };
+                    let ai_btn = flat_button(ai_label, pal.accent, pal.accent_soft, pal.accent);
+                    if ui
+                        .add(ai_btn)
+                        .on_hover_text(lang.pick(
+                            "Generate a reaction description with local Qwen2.5-0.5B model",
+                            "Generează o descriere a reacției cu modelul local Qwen2.5-0.5B",
+                        ))
+                        .clicked()
+                    {
+                        if self.show_ai_panel && !self.llm.is_busy() && self.llm.output().is_empty() {
+                            self.show_ai_panel = false;
+                        } else {
+                            self.show_ai_panel = true;
+                            if self.llm.is_model_available() && !self.llm.is_busy() && self.llm.output().is_empty() {
+                                trigger_ai = true;
+                            }
+                        }
+                    }
+                });
+            });
+            if trigger_ai {
+                self.trigger_ai_explain(ctx);
+            }
+
+            if self.active_reaction.is_some()
+                || eq.nullity > 1
+                || eq.note.is_some()
+                || self.active_hydrated_note.is_some()
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+                    if let Some(rxn) = self.active_reaction {
+                        let cat_fg = reaction_category_color(rxn.category, pal);
+                        badge(
+                            ui,
+                            lang.reaction_cat(rxn.category),
+                            cat_fg,
+                            soft_tint(cat_fg, pal.panel, 0.16),
+                        );
+                        let r_cond = lang.reaction_conditions(rxn);
+                        let r_obs = lang.reaction_observations(rxn);
+                        if !r_cond.is_empty() {
+                            badge(ui, r_cond, pal.muted, pal.panel_alt);
+                        }
+                        if !r_obs.is_empty() {
+                            ui.label(RichText::new(r_obs).size(11.3).color(pal.muted));
+                        }
+                    }
+                    if eq.nullity > 1 {
+                        let msg = eq
+                            .note
+                            .as_deref()
+                            .map(|n| lang.engine_msg(n))
+                            .unwrap_or_else(|| {
+                                lang.pick(
+                                    "Multiple independent balances exist (underdetermined); showing one valid integer solution.",
+                                    "Există multiple egalări independente (sistem nedeterminat); se afișează o soluție întreagă validă.",
+                                )
+                                .to_owned()
+                            });
+                        badge(
+                            ui,
+                            &format!("DOF {}", eq.nullity),
+                            pal.warn,
+                            soft_tint(pal.warn, pal.panel, 0.18),
+                        );
+                        ui.label(RichText::new(msg).size(11.0).color(pal.warn));
+                    }
+                    if let Some(hnote) = &self.active_hydrated_note {
+                        badge(ui, &lang.engine_msg(hnote), pal.accent, pal.accent_soft);
+                    }
+                });
+            }
+        });
+    }
+
+    fn trigger_ai_explain(&mut self, ctx: &egui::Context) {
+        let Some(eq) = &self.balanced else {
+            return;
+        };
+        let lang = self.lang;
+        let rxn = self.active_reaction;
+        let (limiting, excess, products_summary, dh, q, dg, gas_l, est_dt, est_ph) =
+            if let Some(exp) = &self.experiment {
+                let excess: Vec<String> = exp
+                    .rows
+                    .iter()
+                    .filter(|r| !r.is_product && r.status == SpeciesStatus::Excess)
+                    .map(|r| format!("{} ({:.3} mol / {:.2} g left)", r.formula, r.final_mol, r.final_g))
+                    .collect();
+                let prods: Vec<String> = exp
+                    .rows
+                    .iter()
+                    .filter(|r| r.is_product)
+                    .map(|r| {
+                        let base = format!("{} ({:.3} mol, {:.2} g)", r.formula, r.final_mol, r.final_g);
+                        match r.final_volume_l {
+                            Some(v) if r.phase == Phase::Gas => format!("{base}, {}", format_volume(v)),
+                            _ => base,
+                        }
+                    })
+                    .collect();
+                (
+                    exp.limiting_formulas.clone(),
+                    excess,
+                    prods,
+                    exp.dh_kj_mol,
+                    exp.total_heat_kj,
+                    exp.dg_kj_mol,
+                    exp.total_gas_produced_l,
+                    exp.est_delta_temp_c,
+                    exp.est_final_ph,
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), None, None, None, 0.0, None, None)
+            };
+
+        let prompt_input = ReactionPromptInput {
+            equation: eq.format_plain(true),
+            reaction_name: rxn.map(|r| lang.reaction_name(r).to_owned()),
+            category: rxn.map(|r| lang.reaction_cat(r.category).to_owned()),
+            conditions: rxn
+                .map(|r| lang.reaction_conditions(r))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            curated_observation: rxn
+                .map(|r| lang.reaction_observations(r))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            temp_c: self.temp_c,
+            pressure_atm: self.pressure_atm,
+            yield_pct: self.yield_pct,
+            limiting,
+            excess,
+            products_summary,
+            dh_kj_mol: dh,
+            total_heat_kj: q,
+            dg_kj_mol: dg,
+            gas_produced_l: gas_l,
+            est_delta_temp_c: est_dt,
+            est_final_ph: est_ph,
+            lang,
+        };
+        self.llm.explain(prompt_input, ctx.clone());
+    }
+
+    fn draw_ai_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
+        let lang = self.lang;
+        let phase = self.llm.phase().clone();
+        let busy = self.llm.is_busy();
+        let available = self.llm.is_model_available();
+        let loaded = self.llm.is_loaded();
+        let has_output = !self.llm.output().is_empty();
+        let has_eq = self.balanced.is_some();
+
+        let mut do_explain = false;
+        let mut do_download = false;
+        let mut do_cancel = false;
+        let mut do_clear = false;
+        let mut do_unload = false;
+        let mut do_delete = false;
+        let mut do_copy = false;
+        let mut do_close = false;
+
+        let badge_color = match &phase {
+            LlmPhase::Ready => pal.ok,
+            LlmPhase::Downloading { .. } | LlmPhase::Loading | LlmPhase::Generating { .. } => {
+                pal.accent
+            }
+            LlmPhase::Error(_) => pal.danger,
+            LlmPhase::NotDownloaded => pal.muted,
+        };
+
+        card_frame(pal, Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 5.0;
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(lang.pick("AI DESCRIPTION", "DESCRIERE AI"))
+                        .size(10.6)
+                        .strong()
+                        .color(pal.muted),
+                );
+                ui.label(
+                    RichText::new("Qwen2.5-0.5B-Instruct (Q4_K_M)")
+                        .size(10.5)
+                        .family(FontFamily::Monospace)
+                        .color(pal.muted),
+                );
+                badge(
+                    ui,
+                    &lang.llm_phase_text(&phase),
+                    badge_color,
+                    soft_tint(badge_color, pal.panel, 0.16),
+                );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let close_btn = egui::Button::new(RichText::new("×").size(12.0).color(pal.muted))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .min_size(Vec2::new(20.0, 20.0));
+                    if ui
+                        .add(close_btn)
+                        .on_hover_text(lang.pick("Hide AI panel", "Ascunde panoul AI"))
+                        .clicked()
+                    {
+                        do_close = true;
+                    }
+
+                    let cfg_btn = flat_button(
+                        lang.pick("Model", "Model"),
+                        if self.show_ai_settings { pal.accent } else { pal.muted },
+                        if self.show_ai_settings { pal.accent_soft } else { pal.panel_alt },
+                        if self.show_ai_settings { pal.accent } else { pal.border },
+                    );
+                    if ui.add(cfg_btn).clicked() {
+                        self.show_ai_settings = !self.show_ai_settings;
+                    }
+
+                    if busy {
+                        let stop_btn = flat_button(
+                            lang.pick("Stop", "Oprește"),
+                            pal.danger,
+                            soft_tint(pal.danger, pal.panel, 0.14),
+                            pal.danger,
+                        );
+                        if ui.add(stop_btn).clicked() {
+                            do_cancel = true;
+                        }
+                    } else if has_eq {
+                        let label = if !available {
+                            lang.pick("Download & Explain (~469 MB)", "Descarcă și explică (~469 MB)")
+                        } else if has_output {
+                            lang.pick("Regenerate", "Regenerează")
+                        } else {
+                            lang.pick("Explain", "Explică")
+                        };
+                        let go_btn = egui::Button::new(
+                            RichText::new(label).size(11.3).color(Color32::WHITE),
+                        )
+                        .fill(pal.accent)
+                        .stroke(Stroke::new(1.0_f32, pal.accent))
+                        .corner_radius(CornerRadius::same(3))
+                        .min_size(Vec2::new(0.0, 22.0));
+                        if ui.add(go_btn).clicked() {
+                            do_explain = true;
+                        }
+                    }
+
+                    if has_output && !busy {
+                        if ui
+                            .add(flat_button(lang.pick("Clear", "Golește"), pal.muted, pal.panel_alt, pal.border))
+                            .clicked()
+                        {
+                            do_clear = true;
+                        }
+                        if ui
+                            .add(flat_button(lang.pick("Copy", "Copiază"), pal.text, pal.panel_alt, pal.border))
+                            .clicked()
+                        {
+                            do_copy = true;
+                        }
+                    }
+                });
+            });
+
+            if let LlmPhase::Downloading { file, downloaded, total } = &phase {
+                let dl_mb = *downloaded as f64 / 1_048_576.0;
+                let (frac, text) = if *total > 0 {
+                    let tot_mb = *total as f64 / 1_048_576.0;
+                    (
+                        (*downloaded as f32 / *total as f32).clamp(0.0, 1.0),
+                        format!("{file}  ·  {dl_mb:.1} / {tot_mb:.1} MB"),
+                    )
+                } else {
+                    (0.0, format!("{file}  ·  {dl_mb:.1} MB"))
+                };
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .desired_height(15.0)
+                        .text(RichText::new(text).size(10.4).family(FontFamily::Monospace)),
+                );
+            } else if let LlmPhase::Error(err) = &phase {
+                ui.label(RichText::new(err).size(11.4).color(pal.danger));
+            }
+
+            if has_output {
+                result_box(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(self.llm.output()).size(12.0).color(pal.text),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                });
+                ui.label(
+                    RichText::new(lang.pick(
+                        "Generated locally by a 0.5B model — verify chemistry details against the calculated values below.",
+                        "Generat local de un model 0.5B — verifică detaliile chimice față de valorile calculate mai jos.",
+                    ))
+                    .size(10.0)
+                    .color(pal.muted),
+                );
+            } else if !busy && !matches!(phase, LlmPhase::Error(_)) {
+                let prompt_hint = if available {
+                    lang.pick(
+                        "Model is ready offline. Click Explain to generate a concise reaction description.",
+                        "Modelul este disponibil offline. Apasă Explică pentru o descriere concisă a reacției.",
+                    )
+                } else {
+                    lang.pick(
+                        "Optional on-device 0.5B model (Apache-2.0, runs locally on CPU). Downloaded once from Hugging Face and cached — or set a local .gguf under Model.",
+                        "Model local opțional de 0.5B (Apache-2.0, rulează pe CPU). Se descarcă o singură dată de pe Hugging Face — sau alege un fișier .gguf local din Model.",
+                    )
+                };
+                ui.label(RichText::new(prompt_hint).size(11.1).color(pal.muted));
+            }
+
+            if self.show_ai_settings {
+                ui.separator();
+                let cached_mb = self.llm.cached_bytes() as f64 / 1_048_576.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Cache: {} ({cached_mb:.1} MB)",
+                            self.llm.cache_dir().display()
+                        ))
+                        .size(10.4)
+                        .family(FontFamily::Monospace)
+                        .color(pal.muted),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(
+                        RichText::new(lang.pick("Custom GGUF:", "GGUF local:"))
+                            .size(11.0)
+                            .color(pal.muted),
+                    );
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.custom_gguf_buf)
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .hint_text(lang.pick(
+                                "Optional path to local Qwen2.5-0.5B .gguf file...",
+                                "Cale opțională către fișierul local Qwen2.5-0.5B .gguf...",
+                            ))
+                            .desired_width((ui.available_width() - 280.0).max(160.0)),
+                    );
+                    if edit.changed() {
+                        self.llm.set_custom_gguf(self.custom_gguf_buf.clone());
+                    }
+                    if !busy && !available && self.custom_gguf_buf.trim().is_empty() {
+                        if ui
+                            .add(flat_button(
+                                lang.pick("Download only", "Doar descarcă"),
+                                pal.text,
+                                pal.panel_alt,
+                                pal.border,
+                            ))
+                            .clicked()
+                        {
+                            do_download = true;
+                        }
+                    }
+                    if loaded && !busy {
+                        if ui
+                            .add(flat_button(
+                                lang.pick("Unload RAM", "Eliberează RAM"),
+                                pal.text,
+                                pal.panel_alt,
+                                pal.border,
+                            ))
+                            .clicked()
+                        {
+                            do_unload = true;
+                        }
+                    }
+                    if self.llm.cached_bytes() > 0 && !busy {
+                        if ui
+                            .add(flat_button(
+                                lang.pick("Delete cache", "Șterge cache"),
+                                pal.danger,
+                                soft_tint(pal.danger, pal.panel, 0.12),
+                                pal.danger,
+                            ))
+                            .clicked()
+                        {
+                            do_delete = true;
+                        }
+                    }
+                });
+            }
+        });
+
+        if do_copy {
+            ctx.copy_text(self.llm.output().to_owned());
+            self.set_toast(lang.pick("Copied AI description", "Descriere AI copiată"));
+        }
+        if do_clear {
+            self.llm.clear_output();
+        }
+        if do_cancel {
+            self.llm.cancel();
+        }
+        if do_download {
+            self.llm.start_download(ctx.clone());
+        }
+        if do_explain {
+            self.trigger_ai_explain(ctx);
+        }
+        if do_unload {
+            self.llm.unload();
+            self.set_toast(lang.pick("Unloaded model from RAM", "Model eliberat din RAM"));
+        }
+        if do_delete {
+            match self.llm.delete_cached_model() {
+                Ok(()) => self.set_toast(lang.pick("Deleted cached model", "Modelul din cache a fost șters")),
+                Err(e) => self.set_toast(e),
+            }
+        }
+        if do_close {
+            if !busy {
+                self.llm.clear_output();
+            }
+            self.show_ai_panel = false;
+        }
+    }
+
+    fn draw_reactants_card(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.lang;
+        let mut changed = false;
+        let mut remove_idx: Option<usize> = None;
+        let mut submit_quick = false;
+        let allow_remove = self.mode == CalcMode::MixReactants;
+        let exp_rows = self.experiment.as_ref().map(|e| e.rows.clone());
+
+        card_frame(pal, Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(lang.pick("REACTANT QUANTITIES", "CANTITĂȚI REACTANȚI"))
+                        .size(10.6)
+                        .strong()
+                        .color(pal.muted),
+                );
+                if self.mode == CalcMode::CustomEquation {
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "(synced to equation reactants)",
+                            "(sincronizate cu reactanții ecuației)",
+                        ))
+                        .size(10.5)
+                        .color(pal.muted),
+                    );
+                }
+            });
+
+            if !self.inputs.is_empty() {
+                egui::Grid::new("reactant_inputs_grid")
+                    .num_columns(8)
+                    .striped(true)
+                    .spacing(Vec2::new(10.0, 3.0))
+                    .min_col_width(36.0)
+                    .show(ui, |ui| {
+                        for (hdr, right) in [
+                            (lang.pick("Species", "Specie"), false),
+                            (lang.pick("Phase", "Fază"), false),
+                            (lang.pick("Amount", "Cantitate"), false),
+                            (lang.pick("Unit", "Unit."), false),
+                            (lang.pick("Molarity (M)", "Molaritate (M)"), false),
+                            (lang.pick("Initial (mol)", "Inițial (mol)"), true),
+                            (lang.pick("Status", "Statut"), false),
+                            ("", false),
+                        ] {
+                            if right {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(hdr).size(10.8).strong().color(pal.muted));
+                                });
+                            } else {
+                                ui.label(RichText::new(hdr).size(10.8).strong().color(pal.muted));
+                            }
+                        }
+                        ui.end_row();
+
+                        for (idx, inp) in self.inputs.iter_mut().enumerate() {
+                            let canon = engine::canonical_formula(&inp.formula);
+                            let matched_row = exp_rows.as_ref().and_then(|rows| {
+                                find_reactant_row(rows, &canon)
+                            });
+
+                            // Species formula + concise name
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(formula_job(&inp.formula, 13.0, pal.text));
+                                let shown_label = localized_reactant_label(inp, &canon, lang);
+                                if !shown_label.is_empty()
+                                    && !shown_label.eq_ignore_ascii_case(&inp.formula)
+                                {
+                                    ui.label(
+                                        RichText::new(truncate_chars(&shown_label, 28))
+                                            .size(11.0)
+                                            .color(pal.muted),
+                                    );
+                                }
+                            });
+
+                            // Phase ComboBox
+                            egui::ComboBox::from_id_salt(("phase_cb", idx))
+                                .width(48.0)
+                                .selected_text(inp.phase.code())
+                                .show_ui(ui, |ui| {
+                                    for &ph in SELECTABLE_PHASES {
+                                        if ui
+                                            .selectable_value(&mut inp.phase, ph, ph.code())
+                                            .changed()
+                                        {
+                                            if ph != Phase::Aqueous {
+                                                inp.molarity = None;
+                                            } else if inp.molarity.is_none()
+                                                && !is_ionic(&canon)
+                                            {
+                                                inp.molarity = Some(1.0);
+                                            }
+                                            changed = true;
+                                        }
+                                    }
+                                });
+
+                            // Adaptive DragValue for Amount
+                            let speed = (inp.amount.abs() * 0.02).clamp(0.01, 5.0);
+                            if ui
+                                .add_sized(
+                                    [78.0, 20.0],
+                                    egui::DragValue::new(&mut inp.amount)
+                                        .range(0.0..=1_000_000.0)
+                                        .speed(speed)
+                                        .max_decimals(4),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+
+                            // Unit ComboBox
+                            egui::ComboBox::from_id_salt(("unit_cb", idx))
+                                .width(50.0)
+                                .selected_text(inp.unit.label())
+                                .show_ui(ui, |ui| {
+                                    for &u in QuantityUnit::ALL {
+                                        if ui
+                                            .selectable_value(&mut inp.unit, u, u.label())
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+
+                            // Molarity control
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                if let Some(ref mut m) = inp.molarity {
+                                    let m_speed = (m.abs() * 0.02).clamp(0.01, 0.5);
+                                    if ui
+                                        .add_sized(
+                                            [66.0, 20.0],
+                                            egui::DragValue::new(m)
+                                                .range(0.0..=25.0)
+                                                .speed(m_speed)
+                                                .max_decimals(3)
+                                                .suffix(" M"),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    let clear_m = egui::Button::new(
+                                        RichText::new("×").size(10.5).color(pal.muted),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(Vec2::new(16.0, 18.0));
+                                    if ui
+                                        .add(clear_m)
+                                        .on_hover_text(lang.pick("Clear molarity", "Șterge molaritatea"))
+                                        .clicked()
+                                    {
+                                        inp.molarity = None;
+                                        changed = true;
+                                    }
+                                } else if inp.phase == Phase::Aqueous {
+                                    let set_btn = egui::Button::new(
+                                        RichText::new("+M").size(10.5).color(pal.accent),
+                                    )
+                                    .fill(pal.accent_soft)
+                                    .stroke(Stroke::new(1.0_f32, pal.accent))
+                                    .corner_radius(CornerRadius::same(2))
+                                    .min_size(Vec2::new(34.0, 19.0));
+                                    if ui
+                                        .add(set_btn)
+                                        .on_hover_text(lang.pick(
+                                            "Set solution molarity (mol/L)",
+                                            "Setează molaritatea soluției (mol/L)",
+                                        ))
+                                        .clicked()
+                                    {
+                                        inp.molarity = Some(1.0);
+                                        inp.unit = QuantityUnit::Milliliters;
+                                        changed = true;
+                                    }
+                                } else {
+                                    let set_btn = egui::Button::new(
+                                        RichText::new("+M").size(10.5).color(pal.muted),
+                                    )
+                                    .fill(pal.panel_alt)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .corner_radius(CornerRadius::same(2))
+                                    .min_size(Vec2::new(34.0, 19.0));
+                                    if ui
+                                        .add(set_btn)
+                                        .on_hover_text(lang.pick(
+                                            "Convert into an aqueous molar solution",
+                                            "Convertește în soluție apoasă molară",
+                                        ))
+                                        .clicked()
+                                    {
+                                        inp.phase = Phase::Aqueous;
+                                        inp.molarity = Some(1.0);
+                                        inp.unit = QuantityUnit::Milliliters;
+                                        changed = true;
+                                    }
+                                }
+                            });
+
+                            // Initial moles readout
+                            let init_mol = matched_row
+                                .map(|r| r.initial_mol)
+                                .or_else(|| preview_moles(inp, self.temp_c, self.pressure_atm));
+                            let mol_str = init_mol
+                                .map(|m| format!("{m:.4}"))
+                                .unwrap_or_else(|| "—".to_owned());
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(mol_str)
+                                        .size(11.6)
+                                        .family(FontFamily::Monospace)
+                                        .color(pal.text),
+                                );
+                            });
+
+                            // Status badge
+                            if let Some(row) = matched_row {
+                                draw_status_badge(ui, row.status, pal, lang);
+                            } else {
+                                ui.label(RichText::new("—").size(11.0).color(pal.muted));
+                            }
+
+                            // Remove button
+                            if allow_remove {
+                                let rm = egui::Button::new(
+                                    RichText::new("×").size(12.5).color(pal.muted),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::new(20.0, 19.0));
+                                if ui
+                                    .add(rm)
+                                    .on_hover_text(lang.pick("Remove reactant", "Elimină reactant"))
+                                    .clicked()
+                                {
+                                    remove_idx = Some(idx);
+                                }
+                            } else {
+                                ui.label("");
+                            }
+                            ui.end_row();
+                        }
+                    });
+            }
+
+            // Quick add reactant footer row
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.quick_reactant)
+                        .font(FontId::new(11.8, FontFamily::Monospace))
+                        .hint_text(lang.pick(
+                            "Add formula (e.g. NaOH, Fe, H2SO4)...",
+                            "Adaugă formulă (ex. NaOH, Fe, H2SO4)...",
+                        ))
+                        .desired_width(275.0)
+                        .margin(Margin::symmetric(6, 3)),
+                );
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit_quick = true;
+                }
+                let add_btn = flat_button(lang.pick("Add", "Adaugă"), pal.text, pal.panel_alt, pal.border);
+                if ui.add(add_btn).clicked() {
+                    submit_quick = true;
+                }
+                let pt_btn = flat_button(
+                    if self.show_ptable_drawer {
+                        lang.pick("Hide P-Table", "Ascunde Tabel P.")
+                    } else {
+                        lang.pick("Toggle P-Table", "Tabel periodic")
+                    },
+                    pal.accent,
+                    pal.accent_soft,
+                    pal.accent,
+                );
+                if ui.add(pt_btn).clicked() {
+                    self.show_ptable_drawer = !self.show_ptable_drawer;
+                }
+            });
+        });
+
+        if let Some(idx) = remove_idx {
+            let removed = self.inputs.remove(idx);
+            self.recompute();
+            self.set_toast(format!("{} {}", lang.pick("Removed", "Eliminat"), removed.formula));
+        } else if changed {
+            self.recompute();
+        }
+        if submit_quick {
+            self.add_quick_reactant_text();
+        }
+    }
+
+    fn draw_kpi_strip(&self, ui: &mut egui::Ui, pal: &Palette, res: &ExperimentResult) {
+        let lang = self.lang;
+        let limiting_val = if res.limiting_formulas.is_empty() {
+            "—".to_owned()
+        } else {
+            res.limiting_formulas.join(", ")
+        };
+        let limiting_sub = if res.limiting_formulas.len() > 1 {
+            lang.pick("Stoichiometric tie", "Echivalență stoech.").to_owned()
+        } else if res.limiting_formulas.is_empty() {
+            lang.pick("Enter amounts", "Introdu cantități").to_owned()
+        } else {
+            res.rows
+                .iter()
+                .find(|r| !r.is_product && r.status == SpeciesStatus::Limiting)
+                .map(|r| format!("{:.3} mol", r.initial_mol))
+                .unwrap_or_default()
+        };
+
+        let xi_val = format!("{:.4}", res.actual_extent_mol);
+        let xi_sub = if (res.yield_pct - 100.0).abs() > 0.05 {
+            format!("{} {:.4} mol", lang.pick("theor.", "teor."), res.extent_mol)
+        } else {
+            "mol rxn".to_owned()
+        };
+
+        let (dh_val, dh_sub, dh_color) = match res.dh_kj_mol {
+            Some(dh) => (
+                format!("{dh:+.1} kJ/mol"),
+                lang.thermo_source(res.thermo_source).to_owned(),
+                thermo_color(dh, pal),
+            ),
+            None => (
+                "—".to_owned(),
+                lang.pick("Unavailable", "Indisponibil").to_owned(),
+                pal.muted,
+            ),
+        };
+
+        let (q_val, q_sub, q_color) = match res.total_heat_kj {
+            Some(q) => {
+                let tag = if q < -1e-4 {
+                    lang.pick("EXOTHERMIC", "EXOTERMĂ")
+                } else if q > 1e-4 {
+                    lang.pick("ENDOTHERMIC", "ENDOTERMĂ")
+                } else {
+                    lang.pick("THERMONEUTRAL", "TERMONEUTRĂ")
+                };
+                (format!("{q:+.2} kJ"), tag.to_owned(), thermo_color(q, pal))
+            }
+            None => ("—".to_owned(), lang.pick("No ΔH°", "Fără ΔH°").to_owned(), pal.muted),
+        };
+
+        let mut cards: Vec<(&str, String, String, Color32)> = vec![
+            (lang.pick("LIMITING REAGENT", "REACTANT LIMITANT"), limiting_val, limiting_sub, pal.accent),
+            (lang.pick("EXTENT ξ (MOL)", "AVANSARE ξ (MOL)"), xi_val, xi_sub, pal.text),
+            ("ΔH° (KJ/MOL)", dh_val, dh_sub, dh_color),
+            (lang.pick("HEAT q (KJ)", "CĂLDURĂ q (KJ)"), q_val, q_sub, q_color),
+        ];
+
+        if let Some(dg) = res.dg_kj_mol {
+            let spont = if dg < -0.1 {
+                lang.pick("Spontaneous", "Spontană")
+            } else if dg > 0.1 {
+                lang.pick("Non-spontaneous", "Nespontană")
+            } else {
+                lang.pick("At equilibrium", "La echilibru")
+            };
+            cards.push((
+                "ΔG° (KJ/MOL)",
+                format!("{dg:+.1} kJ/mol"),
+                spont.to_owned(),
+                if dg < -0.1 { pal.ok } else { pal.text },
+            ));
+        }
+
+        cards.push((
+            lang.pick("GAS EVOLVED", "GAZ DEGAJAT"),
+            format!("{:.2} L", res.total_gas_produced_l),
+            format!("{:.0} °C / {:.2} atm", self.temp_c, self.pressure_atm),
+            if res.total_gas_produced_l > 0.0 {
+                pal.endo
+            } else {
+                pal.muted
+            },
+        ));
+
+        if res.aqueous_volume_l > 0.0 {
+            let dt_part = res
+                .est_delta_temp_c
+                .map(|dt| format!("{dt:+.1}°C"))
+                .unwrap_or_else(|| "—".to_owned());
+            let ph_part = res
+                .est_final_ph
+                .map(|ph| format!("pH {ph:.2}"))
+                .unwrap_or_else(|| "pH —".to_owned());
+            cards.push((
+                "EST. ΔT / pH",
+                format!("{dt_part} | {ph_part}"),
+                format!("V(aq) {:.0} mL", res.aqueous_volume_l * 1000.0),
+                pal.text,
+            ));
+        }
+
+        let gap = 5.0;
+        let avail_w = ui.available_width();
+        let cols = if avail_w >= cards.len() as f32 * 116.0 {
+            cards.len()
+        } else {
+            ((avail_w / 145.0).floor() as usize).clamp(2, 4)
+        };
+        let card_w = ((avail_w - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(110.0);
+
+        for chunk in cards.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (title, value, sub, val_color) in chunk {
+                    card_frame(pal, Margin::symmetric(8, 4)).show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width((card_w - 18.0).max(80.0));
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(
+                                RichText::new(*title)
+                                    .size(9.3)
+                                    .strong()
+                                    .color(pal.muted),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(value)
+                                        .size(12.2)
+                                        .strong()
+                                        .family(FontFamily::Monospace)
+                                        .color(*val_color),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(sub).size(9.8).color(pal.muted),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                }
+            });
+        }
+    }
+
+    fn draw_stoich_table_card(&self, ui: &mut egui::Ui, pal: &Palette, res: &ExperimentResult) {
+        let lang = self.lang;
+        card_frame(pal, Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+
+            ui.label(
+                RichText::new(lang.pick(
+                    "STOICHIOMETRY BALANCE TABLE",
+                    "TABEL DE BILANȚ STOECHIOMETRIC",
+                ))
+                .size(10.6)
+                .strong()
+                .color(pal.muted),
+            );
+
+            ScrollArea::horizontal()
+                .id_salt("stoich_table_hscroll")
+                .show(ui, |ui| {
+                    egui::Grid::new("stoich_balance_grid")
+                        .num_columns(11)
+                        .striped(true)
+                        .spacing(Vec2::new(12.0, 3.0))
+                        .min_col_width(34.0)
+                        .show(ui, |ui| {
+                            let headers = [
+                                (lang.pick("Side", "Rol"), false),
+                                (lang.pick("Formula", "Formulă"), false),
+                                (lang.pick("Coeff", "Coef."), true),
+                                ("M (g/mol)", true),
+                                (lang.pick("Initial (mol)", "Inițial (mol)"), true),
+                                (lang.pick("Initial (g)", "Inițial (g)"), true),
+                                (lang.pick("Change (mol)", "Variație (mol)"), true),
+                                ("Final (mol)", true),
+                                ("Final (g)", true),
+                                (lang.pick("Final Vol", "Vol. final"), true),
+                                (lang.pick("Status", "Statut"), false),
+                            ];
+                            for (hdr, right) in headers {
+                                if right {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(hdr)
+                                                .size(10.6)
+                                                .strong()
+                                                .color(pal.muted),
+                                        );
+                                    });
+                                } else {
+                                    ui.label(
+                                        RichText::new(hdr)
+                                            .size(10.6)
+                                            .strong()
+                                            .color(pal.muted),
+                                    );
+                                }
+                            }
+                            ui.end_row();
+
+                            for row in &res.rows {
+                                let (side_txt, side_fg) = if row.is_product {
+                                    ("P", pal.ok)
+                                } else {
+                                    ("R", pal.accent)
+                                };
+                                badge(
+                                    ui,
+                                    side_txt,
+                                    side_fg,
+                                    soft_tint(side_fg, pal.panel, 0.16),
+                                );
+
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    ui.label(formula_job(&row.formula, 12.2, pal.text));
+                                    if row.phase != Phase::Unknown {
+                                        ui.label(
+                                            RichText::new(format!("({})", row.phase.code()))
+                                                .size(10.0)
+                                                .color(pal.muted),
+                                        );
+                                    }
+                                });
+
+                                mono_right(ui, &row.coeff.to_string(), pal.text);
+                                mono_right(ui, &format!("{:.3}", row.molar_mass), pal.muted);
+                                mono_right(ui, &format!("{:.4}", row.initial_mol), pal.text);
+                                mono_right(ui, &format!("{:.3}", row.initial_g), pal.text);
+
+                                let delta_color = if row.delta_mol < -1e-9 {
+                                    pal.exo
+                                } else if row.delta_mol > 1e-9 {
+                                    pal.ok
+                                } else {
+                                    pal.muted
+                                };
+                                mono_right(ui, &format!("{:+.4}", row.delta_mol), delta_color);
+                                mono_right(ui, &format!("{:.4}", row.final_mol), pal.text);
+                                mono_right(ui, &format!("{:.3}", row.final_g), pal.text);
+                                mono_right(
+                                    ui,
+                                    &format_volume_opt(row.final_volume_l),
+                                    if row.phase == Phase::Gas && row.final_volume_l.is_some() {
+                                        pal.endo
+                                    } else {
+                                        pal.muted
+                                    },
+                                );
+                                draw_status_badge(ui, row.status, pal, lang);
+                                ui.end_row();
+                            }
+                        });
+                });
+
+            let mass_in: f64 = res
+                .rows
+                .iter()
+                .filter(|r| !r.is_product)
+                .map(|r| r.initial_g)
+                .sum();
+            let mass_out: f64 = res.rows.iter().map(|r| r.final_g).sum();
+            let diff = (mass_out - mass_in).abs();
+            let balanced_ok = mass_in > 0.0 && diff <= (mass_in * 1e-3).max(0.01);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let note = match (lang, (res.yield_pct - 100.0).abs() <= 0.05) {
+                    (Lang::En, true) => format!("Mass in: {mass_in:.2} g  |  Mass out: {mass_out:.2} g"),
+                    (Lang::Ro, true) => format!("Masă intrată: {mass_in:.2} g  |  Masă ieșită: {mass_out:.2} g"),
+                    (Lang::En, false) => format!(
+                        "Mass in: {mass_in:.2} g  |  Mass out (unreacted + product, {:.1}% yield): {mass_out:.2} g",
+                        res.yield_pct
+                    ),
+                    (Lang::Ro, false) => format!(
+                        "Masă intrată: {mass_in:.2} g  |  Masă ieșită (nereacț. + produs, rand. {:.1}%): {mass_out:.2} g",
+                        res.yield_pct
+                    ),
+                };
+                ui.label(
+                    RichText::new(note)
+                        .size(10.8)
+                        .family(FontFamily::Monospace)
+                        .color(pal.muted),
+                );
+                if balanced_ok {
+                    ui.label(
+                        RichText::new(lang.pick("Conserved", "Conservată"))
+                            .size(10.6)
+                            .strong()
+                            .color(pal.ok),
+                    );
+                }
+            });
+        });
+    }
+
+    fn draw_diagrams_row(&mut self, ui: &mut egui::Ui, pal: &Palette, res: &ExperimentResult) {
+        let chart_h = 158.0;
+        let lang = self.lang;
+        if ui.available_width() >= 760.0 {
+            ui.columns(2, |cols| {
+                self.draw_stoich_chart_card(&mut cols[0], pal, res, chart_h);
+                draw_energy_chart_card(&mut cols[1], pal, res, chart_h, lang);
+            });
+        } else {
+            self.draw_stoich_chart_card(ui, pal, res, chart_h);
+            draw_energy_chart_card(ui, pal, res, chart_h, lang);
+        }
+    }
+
+    fn draw_stoich_chart_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        res: &ExperimentResult,
+        chart_h: f32,
+    ) {
+        let init_color = if pal.dark {
+            Color32::from_rgb(92, 114, 138)
+        } else {
+            Color32::from_rgb(138, 155, 174)
+        };
+        let excess_color = pal.warn;
+        let prod_color = pal.ok;
+
+        card_frame(pal, Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let lang = self.lang;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(lang.pick(
+                        "STOICHIOMETRY COMPARISON",
+                        "COMPARAȚIE STOECHIOMETRICĂ",
+                    ))
+                    .size(10.5)
+                    .strong()
+                    .color(pal.muted),
+                );
+                legend_dot(ui, init_color, lang.pick("Init", "Iniț."), pal.muted);
+                legend_dot(ui, excess_color, "Final R", pal.muted);
+                legend_dot(ui, prod_color, "Final P", pal.muted);
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for (unit, label) in [(ChartUnit::Grams, "g"), (ChartUnit::Moles, "mol")] {
+                        let active = self.chart_unit == unit;
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(10.6)
+                                .color(if active { Color32::WHITE } else { pal.muted }),
+                        )
+                        .fill(if active { pal.accent } else { pal.panel_alt })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active { pal.accent } else { pal.border },
+                        ))
+                        .corner_radius(CornerRadius::same(2))
+                        .min_size(Vec2::new(30.0, 18.0));
+                        if ui.add(btn).clicked() {
+                            self.chart_unit = unit;
+                        }
+                    }
+                });
+            });
+
+            let avail_w = ui.available_width().max(180.0);
+            let (rect, response) =
+                ui.allocate_exact_size(Vec2::new(avail_w, chart_h), Sense::hover());
+            let painter = ui.painter_at(rect);
+
+            let plot = Rect::from_min_max(
+                Pos2::new(rect.left() + 46.0, rect.top() + 14.0),
+                Pos2::new(rect.right() - 10.0, rect.bottom() - 28.0),
+            );
+            if plot.width() <= 20.0 || plot.height() <= 20.0 || res.rows.is_empty() {
+                return;
+            }
+
+            let get_vals = |r: &SpeciesResult| match self.chart_unit {
+                ChartUnit::Moles => (r.initial_mol.max(0.0), r.final_mol.max(0.0)),
+                ChartUnit::Grams => (r.initial_g.max(0.0), r.final_g.max(0.0)),
+            };
+
+            let raw_max = res
+                .rows
+                .iter()
+                .map(get_vals)
+                .fold(0.0_f64, |acc, (a, b)| acc.max(a).max(b));
+            let y_max = nice_ceil(raw_max.max(1e-6));
+
+            // 4 horizontal gridlines + baseline
+            let grid_color = soft_tint(pal.border, pal.panel, 0.65);
+            let tick_font = FontId::new(9.5, FontFamily::Monospace);
+            for step in 0..=4 {
+                let frac = step as f32 / 4.0;
+                let y = plot.bottom() - frac * plot.height();
+                let stroke = if step == 0 {
+                    Stroke::new(1.0_f32, pal.border)
+                } else {
+                    Stroke::new(1.0_f32, grid_color)
+                };
+                painter.hline(plot.x_range(), y, stroke);
+                let tick_val = y_max * (step as f64 / 4.0);
+                painter.text(
+                    Pos2::new(plot.left() - 6.0, y),
+                    egui::Align2::RIGHT_CENTER,
+                    format_compact(tick_val),
+                    tick_font.clone(),
+                    pal.muted,
+                );
+            }
+
+            let n = res.rows.len();
+            let col_w = plot.width() / n as f32;
+            let bar_gap = (col_w * 0.08).clamp(2.0, 6.0);
+            let bar_w = ((col_w * 0.68 - bar_gap) * 0.5).clamp(6.0, 28.0);
+            let hover_pos = response.hover_pos();
+            let mut hovered_row: Option<&SpeciesResult> = None;
+            let top_cap = CornerRadius {
+                nw: 2,
+                ne: 2,
+                sw: 0,
+                se: 0,
+            };
+            let val_font = FontId::new(9.0, FontFamily::Monospace);
+
+            for (i, row) in res.rows.iter().enumerate() {
+                let col_left = plot.left() + i as f32 * col_w;
+                let col_rect = Rect::from_min_max(
+                    Pos2::new(col_left + 1.0, plot.top()),
+                    Pos2::new(col_left + col_w - 1.0, plot.bottom()),
+                );
+                if hover_pos.is_some_and(|p| col_rect.contains(p)) {
+                    hovered_row = Some(row);
+                    let hi = if pal.dark {
+                        Color32::from_white_alpha(10)
+                    } else {
+                        Color32::from_black_alpha(10)
+                    };
+                    painter.rect_filled(col_rect, CornerRadius::ZERO, hi);
+                }
+
+                let cx = col_left + col_w * 0.5;
+                let (v_init, v_final) = get_vals(row);
+                let h_init = ((v_init / y_max) as f32 * plot.height()).clamp(0.0, plot.height());
+                let h_final = ((v_final / y_max) as f32 * plot.height()).clamp(0.0, plot.height());
+
+                let r_init = Rect::from_min_max(
+                    Pos2::new(cx - bar_gap * 0.5 - bar_w, plot.bottom() - h_init),
+                    Pos2::new(cx - bar_gap * 0.5, plot.bottom()),
+                );
+                let r_final = Rect::from_min_max(
+                    Pos2::new(cx + bar_gap * 0.5, plot.bottom() - h_final),
+                    Pos2::new(cx + bar_gap * 0.5 + bar_w, plot.bottom()),
+                );
+
+                let f_color = if row.is_product {
+                    prod_color
+                } else {
+                    excess_color
+                };
+
+                if h_init >= 1.0 {
+                    painter.rect_filled(r_init, top_cap, init_color);
+                    if bar_w >= 16.0 {
+                        painter.text(
+                            Pos2::new(r_init.center().x, r_init.top() - 2.0),
+                            egui::Align2::CENTER_BOTTOM,
+                            format_compact(v_init),
+                            val_font.clone(),
+                            pal.muted,
+                        );
+                    }
+                }
+                if h_final >= 1.0 {
+                    painter.rect_filled(r_final, top_cap, f_color);
+                    if bar_w >= 16.0 {
+                        painter.text(
+                            Pos2::new(r_final.center().x, r_final.top() - 2.0),
+                            egui::Align2::CENTER_BOTTOM,
+                            format_compact(v_final),
+                            val_font.clone(),
+                            pal.text,
+                        );
+                    }
+                }
+
+                // Subscripted chemical formula centered under the bar pair
+                let max_chars = ((col_w / 6.2).floor() as usize).clamp(4, 14);
+                let short_formula = truncate_chars(&row.formula, max_chars);
+                let label_size = if n > 7 { 9.8 } else { 10.8 };
+                let galley = ui.fonts(|f| f.layout_job(formula_job(&short_formula, label_size, pal.text)));
+                let gx = cx - galley.size().x * 0.5;
+                let gy = plot.bottom() + 6.0;
+                painter.galley(Pos2::new(gx, gy), galley, pal.text);
+            }
+
+            if let Some(row) = hovered_row {
+                response.on_hover_ui_at_pointer(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(formula_job(
+                        &format!("{} ({})", row.formula, row.phase.code()),
+                        12.5,
+                        pal.text,
+                    ));
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {:.4} mol ({:.3} g)",
+                            lang.pick("Initial:", "Inițial: "),
+                            row.initial_mol,
+                            row.initial_g
+                        ))
+                        .size(11.0)
+                        .family(FontFamily::Monospace),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {:+.4} mol ({:+.3} g)",
+                            lang.pick("Change: ", "Variație:"),
+                            row.delta_mol,
+                            row.delta_g
+                        ))
+                        .size(11.0)
+                        .family(FontFamily::Monospace),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {:.4} mol ({:.3} g)",
+                            lang.pick("Final:  ", "Final:   "),
+                            row.final_mol,
+                            row.final_g
+                        ))
+                        .size(11.0)
+                        .family(FontFamily::Monospace),
+                    );
+                    if let Some(vol) = row.final_volume_l {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}",
+                                lang.pick("Volume: ", "Volum:   "),
+                                format_volume(vol)
+                            ))
+                                .size(11.0)
+                                .family(FontFamily::Monospace)
+                                .color(pal.endo),
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    fn draw_reactions_tab(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.lang;
+        self.ensure_rxn_filter();
+        let total = reactions::REACTIONS.len();
+        let matched = self.rxn_filtered.len();
+        let mut to_load: Option<&'static ReactionDef> = None;
+
+        ui.spacing_mut().item_spacing.y = 6.0;
+
+        card_frame(pal, Margin::symmetric(10, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{}  ({matched} / {total})",
+                        lang.pick("Curated Reactions", "Reacții chimice")
+                    ))
+                    .size(13.5)
+                    .strong()
+                    .color(pal.text),
+                );
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut self.rxn_search)
+                        .hint_text(lang.pick(
+                            "Search name, formula, condition, observation...",
+                            "Caută nume, formulă, condiție, observație...",
+                        ))
+                        .desired_width(340.0)
+                        .margin(Margin::symmetric(7, 4)),
+                );
+                if search.changed() {
+                    self.rxn_filter_ready = false;
+                }
+                if !self.rxn_search.is_empty()
+                    && ui
+                        .add(flat_button(lang.pick("Clear", "Golește"), pal.muted, pal.panel_alt, pal.border))
+                        .clicked()
+                {
+                    self.rxn_search.clear();
+                    self.rxn_filter_ready = false;
+                }
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                let all_active = self.rxn_category.is_none();
+                let all_btn = egui::Button::new(
+                    RichText::new(lang.pick("All", "Toate"))
+                        .size(11.0)
+                        .color(if all_active { Color32::WHITE } else { pal.text }),
+                )
+                .fill(if all_active {
+                    pal.accent
+                } else {
+                    pal.panel_alt
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if all_active { pal.accent } else { pal.border },
+                ))
+                .corner_radius(CornerRadius::same(2))
+                .min_size(Vec2::new(0.0, 21.0));
+                if ui.add(all_btn).clicked() {
+                    self.rxn_category = None;
+                    self.rxn_filter_ready = false;
+                }
+
+                for &cat in ReactionCategory::ALL {
+                    let active = self.rxn_category == Some(cat);
+                    let fg = reaction_category_color(cat, pal);
+                    let pill = egui::Button::new(
+                        RichText::new(lang.reaction_cat(cat))
+                            .size(11.0)
+                            .color(if active { Color32::WHITE } else { pal.text }),
+                    )
+                    .fill(if active { fg } else { pal.panel_alt })
+                    .stroke(Stroke::new(1.0_f32, if active { fg } else { pal.border }))
+                    .corner_radius(CornerRadius::same(2))
+                    .min_size(Vec2::new(0.0, 21.0));
+                    if ui.add(pill).clicked() {
+                        self.rxn_category = if active { None } else { Some(cat) };
+                        self.rxn_filter_ready = false;
+                    }
+                }
+            });
+        });
+
+        self.ensure_rxn_filter();
+        let cache = reaction_cache();
+        let row_h = 68.0;
+
+        ScrollArea::vertical()
+            .id_salt("reactions_browser_scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, self.rxn_filtered.len(), |ui, range| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                for pos in range {
+                    let rxn_idx = self.rxn_filtered[pos];
+                    let rxn = &reactions::REACTIONS[rxn_idx];
+                    let cached = &cache[rxn_idx];
+                    let cat_fg = reaction_category_color(rxn.category, pal);
+
+                    let row_frame = Frame {
+                        fill: pal.panel,
+                        stroke: Stroke::new(1.0_f32, pal.border),
+                        corner_radius: CornerRadius::same(3),
+                        inner_margin: Margin::symmetric(10, 6),
+                        ..Default::default()
+                    };
+
+                    row_frame.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_height(row_h - 19.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+
+                        ui.horizontal(|ui| {
+                            badge(
+                                ui,
+                                lang.reaction_cat(rxn.category),
+                                cat_fg,
+                                soft_tint(cat_fg, pal.panel, 0.16),
+                            );
+                            ui.label(RichText::new(lang.reaction_name(rxn)).size(12.4).strong().color(pal.text));
+                            let r_cond = lang.reaction_conditions(rxn);
+                            if !r_cond.is_empty() {
+                                badge(ui, r_cond, pal.muted, pal.panel_alt);
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let load_btn = egui::Button::new(
+                                    RichText::new(lang.pick("Load", "Încarcă"))
+                                        .size(11.4)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(pal.accent)
+                                .stroke(Stroke::new(1.0_f32, pal.accent))
+                                .corner_radius(CornerRadius::same(3))
+                                .min_size(Vec2::new(52.0, 21.0));
+                                if ui.add(load_btn).clicked() {
+                                    to_load = Some(rxn);
+                                }
+                                if let Some(dh) = rxn.dh_kj_mol {
+                                    ui.label(
+                                        RichText::new(format!("ΔH° {dh:+.1} kJ/mol"))
+                                            .size(11.0)
+                                            .family(FontFamily::Monospace)
+                                            .color(thermo_color(dh, pal)),
+                                    );
+                                }
+                            });
+                        });
+
+                        let eq_resp = if let Some(eq) = &cached.balanced {
+                            ui.add(egui::Label::new(equation_job(eq, 13.0, pal, true)).truncate())
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format_def_plain(rxn))
+                                        .size(12.4)
+                                        .family(FontFamily::Monospace)
+                                        .color(pal.text),
+                                )
+                                .truncate(),
+                            )
+                        };
+                        if let Some(eq) = &cached.balanced {
+                            eq_resp.on_hover_text(eq.format_plain(true));
+                        }
+
+                        let r_obs = lang.reaction_observations(rxn);
+                        if !r_obs.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(r_obs)
+                                        .size(10.8)
+                                        .color(pal.muted),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    });
+                }
+            });
+
+        if let Some(rxn) = to_load {
+            self.load_curated_reaction(rxn);
+        }
+    }
+
+    fn draw_tools_tab(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let mut add_prep: Option<SolutionPrepResult> = None;
+
+        ScrollArea::vertical()
+            .id_salt("tools_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                if ui.available_width() >= 840.0 {
+                    ui.columns(2, |cols| {
+                        self.draw_analyzer_card(&mut cols[0], pal);
+                        add_prep = self.draw_solution_prep_card(&mut cols[1], pal);
+                    });
+                    ui.columns(2, |cols| {
+                        self.draw_dilution_card(&mut cols[0], pal);
+                        self.draw_empirical_card(&mut cols[1], pal);
+                    });
+                } else {
+                    self.draw_analyzer_card(ui, pal);
+                    add_prep = self.draw_solution_prep_card(ui, pal);
+                    self.draw_dilution_card(ui, pal);
+                    self.draw_empirical_card(ui, pal);
+                }
+            });
+
+        if let Some(prep) = add_prep {
+            self.add_prepared_solution(&prep);
+        }
+    }
+
+    fn draw_analyzer_card(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.lang;
+        card_frame(pal, Margin::symmetric(12, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 7.0;
+
+            ui.label(
+                RichText::new(lang.pick(
+                    "Molar Mass & Composition Analyzer",
+                    "Analizator masă molară și compoziție",
+                ))
+                .size(13.8)
+                .strong()
+                .color(pal.text),
+            );
+
+            ui.add(
+                egui::TextEdit::singleline(&mut self.analyzer_formula)
+                    .font(FontId::new(14.0, FontFamily::Monospace))
+                    .hint_text(lang.pick(
+                        "Enter formula, e.g. CuSO4.5H2O",
+                        "Introdu formula, ex. CuSO4.5H2O",
+                    ))
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(7, 4)),
+            );
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                for preset in ANALYZER_PRESETS {
+                    let chip = egui::Button::new(
+                        RichText::new(*preset)
+                            .size(10.8)
+                            .family(FontFamily::Monospace)
+                            .color(pal.text),
+                    )
+                    .fill(pal.panel_alt)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(2))
+                    .min_size(Vec2::new(0.0, 20.0));
+                    if ui.add(chip).clicked() {
+                        self.analyzer_formula = (*preset).to_owned();
+                    }
+                }
+            });
+
+            match engine::parse_formula(self.analyzer_formula.trim()) {
+                Ok(parsed) => {
+                    ui.horizontal(|ui| {
+                        ui.label(formula_job(&parsed.canonical, 20.0, pal.text));
+                        if parsed.charge != 0 {
+                            let ch = format_charge(parsed.charge);
+                            badge(
+                                ui,
+                                &format!("{} {ch}", lang.pick("Charge", "Sarcină")),
+                                pal.accent,
+                                pal.accent_soft,
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("g/mol").size(11.5).color(pal.muted),
+                            );
+                            ui.label(
+                                RichText::new(format!("{:.4}", parsed.molar_mass))
+                                    .size(20.0)
+                                    .strong()
+                                    .family(FontFamily::Monospace)
+                                    .color(pal.accent),
+                            );
+                        });
+                    });
+
+                    if !parsed.fractions.is_empty() {
+                        draw_mass_bar(ui, &parsed.fractions, pal, 22.0, lang);
+
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            egui::Grid::new("analyzer_breakdown_grid")
+                                .num_columns(6)
+                                .striped(true)
+                                .spacing(Vec2::new(18.0, 3.0))
+                                .min_col_width(44.0)
+                                .show(ui, |ui| {
+                                    for (hdr, right) in [
+                                        ("El", false),
+                                        (lang.pick("Name", "Nume"), false),
+                                        (lang.pick("Count", "Nr."), true),
+                                        (lang.pick("Mass (g/mol)", "Masă (g/mol)"), true),
+                                        (lang.pick("Mass %", "Masă %"), true),
+                                    ] {
+                                        if right {
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.label(
+                                                    RichText::new(hdr)
+                                                        .size(10.8)
+                                                        .strong()
+                                                        .color(pal.muted),
+                                                );
+                                            });
+                                        } else {
+                                            ui.label(
+                                                RichText::new(hdr)
+                                                    .size(10.8)
+                                                    .strong()
+                                                    .color(pal.muted),
+                                            );
+                                        }
+                                    }
+                                    ui.label("");
+                                    ui.end_row();
+                                    for fr in &parsed.fractions {
+                                        ui.label(
+                                            RichText::new(&fr.symbol)
+                                                .size(12.0)
+                                                .strong()
+                                                .color(pal.text),
+                                        );
+                                        let el_name = lang.element_name_by_symbol(&fr.symbol, &fr.name);
+                                        ui.label(RichText::new(el_name).size(11.4).color(pal.muted));
+                                        mono_right(ui, &fr.count.to_string(), pal.text);
+                                        mono_right(ui, &format!("{:.4}", fr.mass), pal.text);
+                                        mono_right(ui, &format!("{:.2}%", fr.percent), pal.accent);
+                                        ui.label("");
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    }
+                }
+                Err(err) if !self.analyzer_formula.trim().is_empty() => {
+                    ui.label(RichText::new(lang.engine_msg(&err)).size(11.5).color(pal.danger));
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    fn draw_solution_prep_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+    ) -> Option<SolutionPrepResult> {
+        let lang = self.lang;
+        let mut add_result = None;
+
+        card_frame(pal, Margin::symmetric(12, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            ui.label(
+                RichText::new(lang.pick("Solution Preparation", "Preparare soluție"))
+                    .size(13.8)
+                    .strong()
+                    .color(pal.text),
+            );
+
+            egui::Grid::new("sol_prep_inputs")
+                .num_columns(2)
+                .spacing(Vec2::new(12.0, 6.0))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(lang.pick("Solute formula", "Formula solutului")).size(11.6).color(pal.muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.prep_formula)
+                            .font(FontId::new(13.0, FontFamily::Monospace))
+                            .desired_width(180.0),
+                    );
+                    ui.end_row();
+
+                    ui.label(RichText::new(lang.pick("Target molarity", "Molaritate țintă")).size(11.6).color(pal.muted));
+                    ui.add_sized(
+                        [120.0, 22.0],
+                        egui::DragValue::new(&mut self.prep_molarity)
+                            .range(0.0001..=25.0)
+                            .speed(0.02)
+                            .max_decimals(4)
+                            .suffix(" M"),
+                    );
+                    ui.end_row();
+
+                    ui.label(RichText::new(lang.pick("Final volume", "Volum final")).size(11.6).color(pal.muted));
+                    ui.add_sized(
+                        [120.0, 22.0],
+                        egui::DragValue::new(&mut self.prep_volume_ml)
+                            .range(0.1..=100_000.0)
+                            .speed(1.0)
+                            .max_decimals(2)
+                            .suffix(" mL"),
+                    );
+                    ui.end_row();
+                });
+
+            match engine::calc_solution_prep(
+                self.prep_formula.trim(),
+                self.prep_molarity,
+                self.prep_volume_ml,
+            ) {
+                Ok(prep) => {
+                    result_box(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(lang.pick("Mass to weigh:", "Masă de cântărit:"))
+                                    .size(12.0)
+                                    .color(pal.muted),
+                            );
+                            ui.label(
+                                RichText::new(format!("{:.4} g", prep.mass_g))
+                                    .size(18.0)
+                                    .strong()
+                                    .family(FontFamily::Monospace)
+                                    .color(pal.ok),
+                            );
+                        });
+                        let detail = match lang {
+                            Lang::En => format!(
+                                "Moles needed: {:.5} mol   |   Molar mass: {:.4} g/mol",
+                                prep.moles_needed, prep.molar_mass
+                            ),
+                            Lang::Ro => format!(
+                                "Moli necesari: {:.5} mol   |   Masă molară: {:.4} g/mol",
+                                prep.moles_needed, prep.molar_mass
+                            ),
+                        };
+                        ui.label(
+                            RichText::new(detail)
+                                .size(11.2)
+                                .family(FontFamily::Monospace)
+                                .color(pal.text),
+                        );
+                        let step = match lang {
+                            Lang::En => format!(
+                                "Dissolve {:.3} g {} in distilled H2O, then dilute to {:.1} mL total volume.",
+                                prep.mass_g, prep.formula, prep.target_volume_ml
+                            ),
+                            Lang::Ro => format!(
+                                "Dizolvă {:.3} g {} în apă distilată, apoi adu la volumul total de {:.1} mL.",
+                                prep.mass_g, prep.formula, prep.target_volume_ml
+                            ),
+                        };
+                        ui.label(RichText::new(step).size(11.2).color(pal.muted));
+                    });
+
+                    ui.horizontal(|ui| {
+                        let btn = egui::Button::new(
+                            RichText::new(lang.pick("Add to Calculator", "Adaugă în Calculator"))
+                                .size(12.0)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(pal.accent)
+                        .stroke(Stroke::new(1.0_f32, pal.accent))
+                        .corner_radius(CornerRadius::same(3))
+                        .min_size(Vec2::new(138.0, 26.0));
+                        if ui.add(btn).clicked() {
+                            add_result = Some(prep);
+                        }
+                    });
+                }
+                Err(err) => {
+                    ui.label(RichText::new(lang.engine_msg(&err)).size(11.5).color(pal.danger));
+                }
+            }
+        });
+
+        add_result
+    }
+
+    fn draw_dilution_card(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.lang;
+        card_frame(pal, Margin::symmetric(12, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            ui.label(
+                RichText::new(format!(
+                    "{}  (C1 · V1 = C2 · V2)",
+                    lang.pick("Dilution Calculator", "Calculator de diluție")
+                ))
+                .size(13.8)
+                .strong()
+                .color(pal.text),
+            );
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(lang.pick("Solve for:", "Calculează:")).size(11.5).color(pal.muted));
+                for &field in DilutionField::ALL {
+                    ui.radio_value(&mut self.dil_unknown, field, field.short());
+                }
+            });
+
+            let c1 = (self.dil_unknown != DilutionField::C1).then_some(self.dil_c1);
+            let v1 = (self.dil_unknown != DilutionField::V1).then_some(self.dil_v1);
+            let c2 = (self.dil_unknown != DilutionField::C2).then_some(self.dil_c2);
+            let v2 = (self.dil_unknown != DilutionField::V2).then_some(self.dil_v2);
+            let solved: Result<DilutionResult, String> = engine::solve_dilution(c1, v1, c2, v2);
+
+            egui::Grid::new("dilution_inputs_grid")
+                .num_columns(2)
+                .spacing(Vec2::new(12.0, 6.0))
+                .show(ui, |ui| {
+                    let rows = [
+                        (DilutionField::C1, &mut self.dil_c1, " M", 0.05),
+                        (DilutionField::V1, &mut self.dil_v1, " mL", 1.0),
+                        (DilutionField::C2, &mut self.dil_c2, " M", 0.02),
+                        (DilutionField::V2, &mut self.dil_v2, " mL", 1.0),
+                    ];
+                    for (field, val, suffix, speed) in rows {
+                        ui.label(RichText::new(field.label()).size(11.6).color(pal.muted));
+                        if self.dil_unknown == field {
+                            let solved_num = solved.as_ref().ok().map(|r| match field {
+                                DilutionField::C1 => r.c1,
+                                DilutionField::V1 => r.v1_ml,
+                                DilutionField::C2 => r.c2,
+                                DilutionField::V2 => r.v2_ml,
+                            });
+                            let txt = solved_num
+                                .map(|n| format!("{n:.4}{suffix}"))
+                                .unwrap_or_else(|| "—".to_owned());
+                            ui.label(
+                                RichText::new(txt)
+                                    .size(13.5)
+                                    .strong()
+                                    .family(FontFamily::Monospace)
+                                    .color(pal.accent),
+                            );
+                        } else {
+                            ui.add_sized(
+                                [120.0, 22.0],
+                                egui::DragValue::new(val)
+                                    .range(0.0001..=1_000_000.0)
+                                    .speed(speed)
+                                    .max_decimals(4)
+                                    .suffix(suffix),
+                            );
+                        }
+                        ui.end_row();
+                    }
+                });
+
+            match solved {
+                Ok(r) => {
+                    result_box(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let (val, unit) = match self.dil_unknown {
+                            DilutionField::C1 => (r.c1, "M"),
+                            DilutionField::V1 => (r.v1_ml, "mL"),
+                            DilutionField::C2 => (r.c2, "M"),
+                            DilutionField::V2 => (r.v2_ml, "mL"),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {}:",
+                                    lang.pick("Solved", "Calculat"),
+                                    self.dil_unknown.short()
+                                ))
+                                .size(12.0)
+                                .color(pal.muted),
+                            );
+                            ui.label(
+                                RichText::new(format!("{val:.4} {unit}"))
+                                    .size(17.5)
+                                    .strong()
+                                    .family(FontFamily::Monospace)
+                                    .color(pal.accent),
+                            );
+                        });
+                        if r.v2_ml >= r.v1_ml {
+                            let sol_txt = match lang {
+                                Lang::En => format!(
+                                    "Solvent (H2O) to add: {:.2} mL",
+                                    r.solvent_to_add_ml.max(0.0)
+                                ),
+                                Lang::Ro => format!(
+                                    "Solvent (H2O) de adăugat: {:.2} mL",
+                                    r.solvent_to_add_ml.max(0.0)
+                                ),
+                            };
+                            ui.label(
+                                RichText::new(sol_txt)
+                                    .size(11.4)
+                                    .family(FontFamily::Monospace)
+                                    .color(pal.ok),
+                            );
+                        } else {
+                            let warn_txt = match lang {
+                                Lang::En => format!(
+                                    "Warning: V2 ({:.2} mL) < V1 ({:.2} mL) — target is more concentrated than stock; dilution cannot achieve this.",
+                                    r.v2_ml, r.v1_ml
+                                ),
+                                Lang::Ro => format!(
+                                    "Atenție: V2 ({:.2} mL) < V1 ({:.2} mL) — soluția țintă este mai concentrată decât stocul; nu se poate obține prin diluție.",
+                                    r.v2_ml, r.v1_ml
+                                ),
+                            };
+                            ui.label(RichText::new(warn_txt).size(11.2).color(pal.warn));
+                        }
+                    });
+                }
+                Err(err) => {
+                    ui.label(RichText::new(lang.engine_msg(&err)).size(11.5).color(pal.danger));
+                }
+            }
+        });
+    }
+
+    fn draw_empirical_card(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let lang = self.lang;
+        let mut remove_idx: Option<usize> = None;
+
+        card_frame(pal, Margin::symmetric(12, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 7.0;
+
+            ui.label(
+                RichText::new(lang.pick(
+                    "Empirical & Molecular Formula Solver",
+                    "Formulă empirică și moleculară",
+                ))
+                .size(13.8)
+                .strong()
+                .color(pal.text),
+            );
+
+            egui::Grid::new("empirical_inputs_grid")
+                .num_columns(3)
+                .spacing(Vec2::new(8.0, 4.0))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Element").size(10.8).strong().color(pal.muted));
+                    ui.label(
+                        RichText::new(lang.pick("Mass (g) or %", "Masă (g) sau %"))
+                            .size(10.8)
+                            .strong()
+                            .color(pal.muted),
+                    );
+                    ui.label("");
+                    ui.end_row();
+
+                    let can_remove = self.emp_rows.len() > 1;
+                    for (idx, (sym, val)) in self.emp_rows.iter_mut().enumerate() {
+                        ui.add(
+                            egui::TextEdit::singleline(sym)
+                                .id_salt(("emp_sym", idx))
+                                .font(FontId::new(12.4, FontFamily::Monospace))
+                                .desired_width(64.0),
+                        );
+                        ui.add_sized(
+                            [104.0, 21.0],
+                            egui::DragValue::new(val)
+                                .range(0.0..=100_000.0)
+                                .speed(0.1)
+                                .max_decimals(3),
+                        );
+                        if can_remove {
+                            let rm = egui::Button::new(
+                                RichText::new("×").size(12.0).color(pal.muted),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE);
+                            if ui.add(rm).clicked() {
+                                remove_idx = Some(idx);
+                            }
+                        } else {
+                            ui.label("");
+                        }
+                        ui.end_row();
+                    }
+                });
+
+            if let Some(idx) = remove_idx {
+                self.emp_rows.remove(idx);
+            }
+
+            ui.horizontal(|ui| {
+                if ui
+                    .add(flat_button("+ Element", pal.text, pal.panel_alt, pal.border))
+                    .clicked()
+                {
+                    self.emp_rows.push(("N".to_owned(), 10.0));
+                }
+                ui.checkbox(&mut self.emp_use_mm, lang.pick("Molar mass hint:", "Masă molară:"));
+                if self.emp_use_mm {
+                    ui.add_sized(
+                        [98.0, 21.0],
+                        egui::DragValue::new(&mut self.emp_mm_hint)
+                            .range(1.0..=100_000.0)
+                            .speed(0.5)
+                            .max_decimals(2)
+                            .suffix(" g/mol"),
+                    );
+                }
+            });
+
+            let clean_rows: Vec<(String, f64)> = self
+                .emp_rows
+                .iter()
+                .filter(|(s, v)| !s.trim().is_empty() && *v > 0.0)
+                .map(|(s, v)| (s.trim().to_owned(), *v))
+                .collect();
+            let hint = self.emp_use_mm.then_some(self.emp_mm_hint);
+            let solved: Result<EmpiricalResult, String> =
+                engine::calc_empirical_formula(&clean_rows, hint);
+
+            match solved {
+                Ok(emp) => {
+                    result_box(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(lang.pick("Empirical:", "Empirică:")).size(11.6).color(pal.muted));
+                            ui.label(formula_job(&emp.empirical_formula, 17.5, pal.accent));
+                            ui.label(
+                                RichText::new(format!("({:.3} g/mol)", emp.empirical_mass))
+                                    .size(11.0)
+                                    .family(FontFamily::Monospace)
+                                    .color(pal.muted),
+                            );
+                            if let Some(mol_f) = &emp.molecular_formula {
+                                draw_vsep(ui, pal.border, 16.0);
+                                ui.label(RichText::new(lang.pick("Molecular:", "Moleculară:")).size(11.6).color(pal.muted));
+                                ui.label(formula_job(mol_f, 17.5, pal.ok));
+                                if let Some(mult) = emp.multiplier {
+                                    badge(
+                                        ui,
+                                        &format!("×{mult}"),
+                                        pal.ok,
+                                        soft_tint(pal.ok, pal.panel, 0.16),
+                                    );
+                                }
+                            }
+                        });
+
+                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                            egui::Grid::new("empirical_ratio_grid")
+                                .num_columns(4)
+                                .striped(true)
+                                .spacing(Vec2::new(18.0, 2.0))
+                                .min_col_width(44.0)
+                                .show(ui, |ui| {
+                                    for (hdr, right) in [
+                                        ("El", false),
+                                        (lang.pick("Raw ratio", "Raport brut"), true),
+                                        (lang.pick("Integer", "Întreg"), true),
+                                    ] {
+                                        if right {
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.label(
+                                                    RichText::new(hdr)
+                                                        .size(10.5)
+                                                        .strong()
+                                                        .color(pal.muted),
+                                                );
+                                            });
+                                        } else {
+                                            ui.label(
+                                                RichText::new(hdr)
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(pal.muted),
+                                            );
+                                        }
+                                    }
+                                    ui.label("");
+                                    ui.end_row();
+                                    for (sym, raw, integer) in &emp.ratios {
+                                        ui.label(RichText::new(sym).size(11.5).strong().color(pal.text));
+                                        mono_right(ui, &format!("{raw:.3}"), pal.muted);
+                                        mono_right(ui, &integer.to_string(), pal.text);
+                                        ui.label("");
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    });
+                }
+                Err(err) => {
+                    ui.label(RichText::new(lang.engine_msg(&err)).size(11.5).color(pal.danger));
+                }
+            }
+        });
+    }
+}
+
+impl eframe::App for ChimSimApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.llm.poll();
+        let pal = self.palette();
+        if self.applied_dark_mode != Some(self.dark_mode) {
+            pal.apply(ctx);
+            self.applied_dark_mode = Some(self.dark_mode);
+        }
+
+        self.draw_top_bar(ctx, &pal);
+        self.draw_status_bar(ctx, &pal);
+
+        let mut pending_action: Option<PickerAction> = None;
+
+        if self.tab == Tab::Calculator && self.show_ptable_drawer {
+            let drawer_frame = Frame {
+                fill: pal.panel,
+                stroke: Stroke::NONE,
+                inner_margin: Margin::symmetric(10, 6),
+                ..Default::default()
+            };
+            let resp = egui::TopBottomPanel::bottom("ptable_drawer")
+                .default_height(252.0)
+                .height_range(210.0..=350.0)
+                .resizable(true)
+                .frame(drawer_frame)
+                .show(ctx, |ui| {
+                    if let Some(act) = self.ptable.show_compact(ui, &pal, self.temp_c, self.lang) {
+                        pending_action = Some(act);
+                    }
+                });
+            let r = resp.response.rect;
+            ctx.layer_painter(resp.response.layer_id).hline(
+                r.x_range(),
+                r.top() + 0.5,
+                Stroke::new(1.0_f32, pal.border),
+            );
+        }
+
+        if self.tab == Tab::Calculator && self.show_lib_sidebar {
+            let side_frame = Frame {
+                fill: pal.panel,
+                stroke: Stroke::NONE,
+                inner_margin: Margin::symmetric(8, 7),
+                ..Default::default()
+            };
+            let resp = egui::SidePanel::left("library_sidebar")
+                .default_width(286.0)
+                .width_range(240.0..=380.0)
+                .resizable(true)
+                .frame(side_frame)
+                .show(ctx, |ui| {
+                    if let Some(act) = self.library.show_sidebar(ui, &pal, self.lang) {
+                        pending_action = Some(act);
+                    }
+                });
+            let r = resp.response.rect;
+            ctx.layer_painter(resp.response.layer_id).vline(
+                r.right() - 0.5,
+                r.y_range(),
+                Stroke::new(1.0_f32, pal.border),
+            );
+        }
+
+        let central_frame = Frame {
+            fill: pal.bg,
+            stroke: Stroke::NONE,
+            inner_margin: Margin::symmetric(10, 8),
+            ..Default::default()
+        };
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ctx, |ui| match self.tab {
+                Tab::Calculator => self.draw_calculator(ui, ctx, &pal),
+                Tab::PeriodicTable => {
+                    if let Some(act) = self.ptable.show_full(ui, &pal, self.temp_c, self.lang) {
+                        pending_action = Some(act);
+                    }
+                }
+                Tab::Library => {
+                    if let Some(act) = self.library.show_full(ui, &pal, self.lang) {
+                        pending_action = Some(act);
+                    }
+                }
+                Tab::Reactions => self.draw_reactions_tab(ui, &pal),
+                Tab::Tools => self.draw_tools_tab(ui, &pal),
+            });
+
+        if let Some(action) = pending_action {
+            self.handle_picker_action(action);
+        }
+    }
+}
+
+fn draw_energy_chart_card(ui: &mut egui::Ui, pal: &Palette, res: &ExperimentResult, chart_h: f32, lang: Lang) {
+    card_frame(pal, Margin::symmetric(10, 6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(lang.pick(
+                    "REACTION ENERGY COORDINATE",
+                    "DIAGRAMĂ ENERGETICĂ A REACȚIEI",
+                ))
+                .size(10.5)
+                .strong()
+                .color(pal.muted),
+            );
+            if let Some(dh) = res.dh_kj_mol {
+                let (tag, col) = if dh < -0.05 {
+                    (lang.pick("EXOTHERMIC", "EXOTERMĂ"), pal.exo)
+                } else if dh > 0.05 {
+                    (lang.pick("ENDOTHERMIC", "ENDOTERMĂ"), pal.endo)
+                } else {
+                    (lang.pick("ATHERMAL", "ATERMĂ"), pal.muted)
+                };
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    badge(ui, tag, col, soft_tint(col, pal.panel, 0.16));
+                });
+            }
+        });
+
+        let avail_w = ui.available_width().max(180.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, chart_h), Sense::hover());
+        let painter = ui.painter_at(rect);
+
+        let Some(dh) = res.dh_kj_mol else {
+            let box_rect = rect.shrink(12.0);
+            painter.rect_filled(box_rect, CornerRadius::same(2), pal.panel_alt);
+            painter.rect_stroke(
+                box_rect,
+                CornerRadius::same(2),
+                Stroke::new(1.0_f32, pal.border),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                box_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                lang.pick(
+                    "Thermodynamic ΔH° unavailable for one or more species",
+                    "ΔH° termodinamic indisponibil pentru una sau mai multe specii",
+                ),
+                FontId::new(11.6, FontFamily::Proportional),
+                pal.muted,
+            );
+            return;
+        };
+
+        let plot = Rect::from_min_max(
+            Pos2::new(rect.left() + 30.0, rect.top() + 12.0),
+            Pos2::new(rect.right() - 10.0, rect.bottom() - 24.0),
+        );
+        if plot.width() <= 40.0 || plot.height() <= 30.0 {
+            return;
+        }
+
+        // L-shaped axes
+        let axis_stroke = Stroke::new(1.0_f32, pal.border);
+        painter.vline(plot.left(), plot.y_range(), axis_stroke);
+        painter.hline(plot.x_range(), plot.bottom(), axis_stroke);
+        painter.text(
+            Pos2::new(plot.left() - 10.0, plot.top() + 8.0),
+            egui::Align2::CENTER_CENTER,
+            "H",
+            FontId::new(10.8, FontFamily::Proportional),
+            pal.muted,
+        );
+        painter.text(
+            Pos2::new(plot.center().x, rect.bottom() - 8.0),
+            egui::Align2::CENTER_CENTER,
+            lang.pick("Reaction coordinate →", "Coordonată de reacție →"),
+            FontId::new(10.2, FontFamily::Proportional),
+            pal.muted,
+        );
+
+        let ux = |u: f32| plot.left() + u * plot.width();
+        let (y_react, y_prod, y_peak) = if dh < -0.05 {
+            (
+                plot.top() + plot.height() * 0.42,
+                plot.top() + plot.height() * 0.80,
+                plot.top() + plot.height() * 0.14,
+            )
+        } else if dh > 0.05 {
+            (
+                plot.top() + plot.height() * 0.80,
+                plot.top() + plot.height() * 0.42,
+                plot.top() + plot.height() * 0.14,
+            )
+        } else {
+            let mid = plot.top() + plot.height() * 0.64;
+            (mid, mid, plot.top() + plot.height() * 0.22)
+        };
+
+        let curve_color = thermo_color(dh, pal);
+        let guide_stroke = Stroke::new(1.0_f32, soft_tint(pal.muted, pal.panel, 0.55));
+
+        // Dashed guide lines from reactant level & barrier peak
+        draw_dashed_hline(&painter, ux(0.24), ux(0.88), y_react, 4.0, 3.5, guide_stroke);
+        draw_dashed_hline(&painter, ux(0.14), ux(0.44), y_peak, 4.0, 3.5, guide_stroke);
+
+        // Smooth Hermite 2D energy profile curve (zero slope at shelves and crest)
+        let mut pts = Vec::with_capacity(56);
+        pts.push(Pos2::new(ux(0.04), y_react));
+        pts.push(Pos2::new(ux(0.24), y_react));
+        let steps = 24;
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let s = t * t * (3.0 - 2.0 * t);
+            pts.push(Pos2::new(ux(0.24 + 0.20 * t), y_react + (y_peak - y_react) * s));
+        }
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let s = t * t * (3.0 - 2.0 * t);
+            pts.push(Pos2::new(ux(0.44 + 0.19 * t), y_peak + (y_prod - y_peak) * s));
+        }
+        pts.push(Pos2::new(ux(0.96), y_prod));
+        painter.line(pts, Stroke::new(2.2_f32, curve_color));
+
+        // Crisp flat horizontal shelf overlays
+        let shelf_stroke = Stroke::new(2.6_f32, pal.text);
+        painter.hline(ux(0.04)..=ux(0.24), y_react, shelf_stroke);
+        painter.hline(ux(0.63)..=ux(0.96), y_prod, shelf_stroke);
+
+        // Shelf captions positioned opposite the ΔH° gap so text never intersects arrows
+        let cap_font = FontId::new(10.5, FontFamily::Proportional);
+        let cap_react = lang.pick("Reactants", "Reactanți");
+        let cap_prod = lang.pick("Products", "Produși");
+        if dh < -0.05 {
+            painter.text(
+                Pos2::new(ux(0.05), y_react + 6.0),
+                egui::Align2::LEFT_TOP,
+                cap_react,
+                cap_font.clone(),
+                pal.text,
+            );
+            painter.text(
+                Pos2::new(ux(0.80), y_prod + 6.0),
+                egui::Align2::CENTER_TOP,
+                cap_prod,
+                cap_font,
+                pal.text,
+            );
+        } else {
+            painter.text(
+                Pos2::new(ux(0.05), y_react + 6.0),
+                egui::Align2::LEFT_TOP,
+                cap_react,
+                cap_font.clone(),
+                pal.text,
+            );
+            painter.text(
+                Pos2::new(ux(0.80), y_prod - 6.0),
+                egui::Align2::CENTER_BOTTOM,
+                cap_prod,
+                cap_font,
+                pal.text,
+            );
+        }
+
+        // Qualitative activation energy arrow (Ea)
+        let ea_x = ux(0.18);
+        draw_vertical_arrow(&painter, ea_x, y_react, y_peak, pal.muted, false);
+        painter.text(
+            Pos2::new(ea_x + 5.0, (y_react + y_peak) * 0.5),
+            egui::Align2::LEFT_CENTER,
+            lang.pick("Ea (qual.)", "Ea (calit.)"),
+            FontId::new(9.4, FontFamily::Proportional),
+            pal.muted,
+        );
+
+        // Exact ΔH° arrow + inline readout (clamped so wide numbers never clip plot edge)
+        let dh_font = FontId::new(10.0, FontFamily::Monospace);
+        let q_font = FontId::new(9.8, FontFamily::Monospace);
+        let dh_line = format!("ΔH° = {dh:+.1} kJ/mol");
+        let q_line = res.total_heat_kj.map(|q| format!("q = {q:+.2} kJ"));
+        let text_w = ui.fonts(|f| {
+            let w1 = f.layout_no_wrap(dh_line.clone(), dh_font.clone(), curve_color).size().x;
+            let w2 = q_line
+                .as_ref()
+                .map(|ql| f.layout_no_wrap(ql.clone(), q_font.clone(), pal.muted).size().x)
+                .unwrap_or(0.0);
+            w1.max(w2)
+        });
+        let dh_x = ux(0.67).min((plot.right() - text_w - 10.0).max(ux(0.58)));
+        if (y_prod - y_react).abs() > 8.0 {
+            draw_vertical_arrow(&painter, dh_x, y_react, y_prod, curve_color, false);
+        }
+        let mid_y = (y_react + y_prod) * 0.5;
+        let label_x = dh_x + 7.0;
+        if let Some(q_txt) = q_line {
+            painter.text(
+                Pos2::new(label_x, mid_y - 6.5),
+                egui::Align2::LEFT_CENTER,
+                dh_line,
+                dh_font,
+                curve_color,
+            );
+            painter.text(
+                Pos2::new(label_x, mid_y + 6.5),
+                egui::Align2::LEFT_CENTER,
+                q_txt,
+                q_font,
+                pal.muted,
+            );
+        } else {
+            painter.text(
+                Pos2::new(label_x, mid_y),
+                egui::Align2::LEFT_CENTER,
+                dh_line,
+                dh_font,
+                curve_color,
+            );
+        }
+    });
+}
+
+fn draw_warnings_card(ui: &mut egui::Ui, pal: &Palette, warnings: &[String], lang: Lang) {
+    let frame = Frame {
+        fill: soft_tint(pal.warn, pal.panel, 0.12),
+        stroke: Stroke::new(1.0_f32, soft_tint(pal.warn, pal.border, 0.7)),
+        corner_radius: CornerRadius::same(3),
+        inner_margin: Margin::symmetric(10, 5),
+        ..Default::default()
+    };
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+            badge(ui, lang.pick("NOTE", "NOTĂ"), pal.warn, soft_tint(pal.warn, pal.panel, 0.2));
+            let joined = warnings
+                .iter()
+                .map(|w| lang.engine_msg(w))
+                .collect::<Vec<_>>()
+                .join("  •  ");
+            ui.label(RichText::new(joined).size(11.0).color(pal.text));
+        });
+    });
+}
+
+fn draw_dashed_hline(
+    painter: &egui::Painter,
+    x0: f32,
+    x1: f32,
+    y: f32,
+    dash: f32,
+    gap: f32,
+    stroke: Stroke,
+) {
+    let mut x = x0.min(x1);
+    let end = x0.max(x1);
+    let step = (dash + gap).max(1.0);
+    while x < end {
+        let seg_end = (x + dash).min(end);
+        painter.hline(x..=seg_end, y, stroke);
+        x += step;
+    }
+}
+
+fn draw_vertical_arrow(
+    painter: &egui::Painter,
+    x: f32,
+    y_from: f32,
+    y_to: f32,
+    color: Color32,
+    double_headed: bool,
+) {
+    let dir = if y_to >= y_from { 1.0 } else { -1.0 };
+    let head = 6.0_f32.min((y_to - y_from).abs() * 0.4);
+    let half_w = 3.5;
+    let line_start = if double_headed {
+        y_from + dir * head
+    } else {
+        y_from
+    };
+    let line_end = y_to - dir * head;
+    painter.vline(x, line_start.min(line_end)..=line_start.max(line_end), Stroke::new(1.5_f32, color));
+
+    let tip = Pos2::new(x, y_to);
+    let left = Pos2::new(x - half_w, y_to - dir * head);
+    let right = Pos2::new(x + half_w, y_to - dir * head);
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, left, right],
+        color,
+        Stroke::NONE,
+    ));
+
+    if double_headed {
+        let tip0 = Pos2::new(x, y_from);
+        let l0 = Pos2::new(x - half_w, y_from + dir * head);
+        let r0 = Pos2::new(x + half_w, y_from + dir * head);
+        painter.add(egui::Shape::convex_polygon(
+            vec![tip0, l0, r0],
+            color,
+            Stroke::NONE,
+        ));
+    }
+}
+
+fn card_frame(pal: &Palette, margin: Margin) -> Frame {
+    Frame {
+        fill: pal.panel,
+        stroke: Stroke::new(1.0_f32, pal.border),
+        corner_radius: CornerRadius::same(3),
+        inner_margin: margin,
+        ..Default::default()
+    }
+}
+
+fn result_box(pal: &Palette) -> Frame {
+    Frame {
+        fill: pal.panel_alt,
+        stroke: Stroke::new(1.0_f32, pal.border),
+        corner_radius: CornerRadius::same(3),
+        inner_margin: Margin::symmetric(10, 8),
+        ..Default::default()
+    }
+}
+
+fn flat_button(label: &str, fg: Color32, fill: Color32, border: Color32) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(label).size(11.4).color(fg))
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(3))
+        .min_size(Vec2::new(0.0, 22.0))
+}
+
+fn draw_vsep(ui: &mut egui::Ui, color: Color32, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(4.0, height), Sense::hover());
+    ui.painter()
+        .vline(rect.center().x, rect.y_range(), Stroke::new(1.0_f32, color));
+}
+
+fn legend_dot(ui: &mut egui::Ui, color: Color32, text: &str, text_color: Color32) {
+    ui.add_space(6.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(1), color);
+    ui.label(RichText::new(text).size(10.0).color(text_color));
+}
+
+fn mono_right(ui: &mut egui::Ui, text: &str, color: Color32) {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.label(
+            RichText::new(text)
+                .size(11.3)
+                .family(FontFamily::Monospace)
+                .color(color),
+        );
+    });
+}
+
+fn draw_status_badge(ui: &mut egui::Ui, status: SpeciesStatus, pal: &Palette, lang: Lang) {
+    let fg = match status {
+        SpeciesStatus::Limiting => pal.accent,
+        SpeciesStatus::Stoichiometric => pal.ok,
+        SpeciesStatus::Excess => pal.warn,
+        SpeciesStatus::Product => pal.ok,
+        SpeciesStatus::MissingInput => pal.danger,
+    };
+    badge(ui, lang.species_status(status), fg, soft_tint(fg, pal.panel, 0.16));
+}
+
+fn equation_job(
+    eq: &BalancedEquation,
+    size: f32,
+    pal: &Palette,
+    include_states: bool,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let plus_fmt = TextFormat {
+        font_id: FontId::new(size * 0.88, FontFamily::Proportional),
+        color: pal.muted,
+        ..Default::default()
+    };
+    let coeff_fmt = TextFormat {
+        font_id: FontId::new(size, FontFamily::Proportional),
+        color: pal.accent,
+        ..Default::default()
+    };
+    let state_fmt = TextFormat {
+        font_id: FontId::new(size * 0.64, FontFamily::Proportional),
+        color: pal.muted,
+        valign: Align::BOTTOM,
+        ..Default::default()
+    };
+    let arrow_fmt = TextFormat {
+        font_id: FontId::new(size * 0.96, FontFamily::Proportional),
+        color: pal.accent,
+        ..Default::default()
+    };
+
+    for (side_idx, terms) in [&eq.reactants, &eq.products].iter().enumerate() {
+        if side_idx == 1 {
+            let arrow = if eq.reversible { "  ⇌  " } else { "  →  " };
+            job.append(arrow, 0.0, arrow_fmt.clone());
+        }
+        for (i, term) in terms.iter().enumerate() {
+            if i > 0 {
+                job.append(" + ", 0.0, plus_fmt.clone());
+            }
+            if term.coeff > 1 {
+                job.append(&format!("{} ", term.coeff), 0.0, coeff_fmt.clone());
+            }
+            append_layout_job(&mut job, formula_job(&term.formula, size, pal.text));
+            if include_states && term.phase != Phase::Unknown {
+                job.append(&format!("({})", term.phase.code()), 0.0, state_fmt.clone());
+            }
+        }
+    }
+    job
+}
+
+fn append_layout_job(dst: &mut LayoutJob, src: LayoutJob) {
+    let base = dst.text.len();
+    dst.text.push_str(&src.text);
+    for mut sec in src.sections {
+        sec.byte_range.start += base;
+        sec.byte_range.end += base;
+        dst.sections.push(sec);
+    }
+}
+
+fn soft_tint(fg: Color32, bg: Color32, alpha: f32) -> Color32 {
+    let a = alpha.clamp(0.0, 1.0);
+    let mix = |f: u8, b: u8| -> u8 { ((f as f32) * a + (b as f32) * (1.0 - a)).round() as u8 };
+    Color32::from_rgb(mix(fg.r(), bg.r()), mix(fg.g(), bg.g()), mix(fg.b(), bg.b()))
+}
+
+fn thermo_color(val: f64, pal: &Palette) -> Color32 {
+    if val < -0.05 {
+        pal.exo
+    } else if val > 0.05 {
+        pal.endo
+    } else {
+        pal.muted
+    }
+}
+
+fn reaction_category_color(cat: ReactionCategory, pal: &Palette) -> Color32 {
+    if pal.dark {
+        match cat {
+            ReactionCategory::AcidBase => Color32::from_rgb(86, 178, 255),
+            ReactionCategory::Precipitation => Color32::from_rgb(232, 184, 72),
+            ReactionCategory::SingleDisplacement => Color32::from_rgb(106, 204, 152),
+            ReactionCategory::DoubleDisplacement => Color32::from_rgb(122, 194, 212),
+            ReactionCategory::Synthesis => Color32::from_rgb(112, 206, 118),
+            ReactionCategory::Decomposition => Color32::from_rgb(228, 138, 92),
+            ReactionCategory::Combustion => Color32::from_rgb(240, 110, 76),
+            ReactionCategory::Redox => Color32::from_rgb(190, 142, 242),
+            ReactionCategory::GasEvolution => Color32::from_rgb(88, 202, 218),
+            ReactionCategory::Thermal => Color32::from_rgb(236, 148, 84),
+            ReactionCategory::Hydrolysis => Color32::from_rgb(104, 166, 238),
+            ReactionCategory::Complexation => Color32::from_rgb(218, 128, 198),
+            ReactionCategory::Organic => Color32::from_rgb(164, 202, 102),
+            ReactionCategory::Ionic => Color32::from_rgb(154, 168, 240),
+        }
+    } else {
+        match cat {
+            ReactionCategory::AcidBase => Color32::from_rgb(20, 102, 204),
+            ReactionCategory::Precipitation => Color32::from_rgb(166, 116, 12),
+            ReactionCategory::SingleDisplacement => Color32::from_rgb(24, 128, 78),
+            ReactionCategory::DoubleDisplacement => Color32::from_rgb(24, 118, 140),
+            ReactionCategory::Synthesis => Color32::from_rgb(34, 132, 46),
+            ReactionCategory::Decomposition => Color32::from_rgb(184, 84, 34),
+            ReactionCategory::Combustion => Color32::from_rgb(198, 56, 28),
+            ReactionCategory::Redox => Color32::from_rgb(118, 62, 184),
+            ReactionCategory::GasEvolution => Color32::from_rgb(16, 126, 146),
+            ReactionCategory::Thermal => Color32::from_rgb(182, 92, 22),
+            ReactionCategory::Hydrolysis => Color32::from_rgb(32, 98, 184),
+            ReactionCategory::Complexation => Color32::from_rgb(158, 52, 134),
+            ReactionCategory::Organic => Color32::from_rgb(92, 128, 24),
+            ReactionCategory::Ionic => Color32::from_rgb(70, 86, 176),
+        }
+    }
+}
+
+fn localized_reactant_label(inp: &ReactantInput, canon: &str, lang: Lang) -> String {
+    if let Some(sub) = inp
+        .substance_id
+        .as_deref()
+        .and_then(substances::by_id)
+    {
+        return lang.substance_name(sub).to_owned();
+    }
+    if let Some(el) = elements::by_symbol(canon) {
+        return lang.element_name(el).to_owned();
+    }
+    if let Some(sub) = substances::best_by_formula(canon, Some(inp.phase)) {
+        if !inp.label.ends_with("(prep)") {
+            return lang.substance_name(sub).to_owned();
+        }
+    }
+    if lang == Lang::Ro {
+        if let Some(el) = elements::ELEMENTS
+            .iter()
+            .find(|e| elements::standard_formula(e) == canon)
+        {
+            return format!("{} ({canon})", lang.element_name(el));
+        }
+    }
+    inp.label.clone()
+}
+
+fn is_ionic(canonical: &str) -> bool {
+    canonical == "e^-" || canonical.contains('^') || canonical.ends_with('+') || canonical.ends_with('-')
+}
+
+fn infer_phase(formula: &str) -> Phase {
+    let canon = engine::canonical_formula(formula);
+    if is_ionic(&canon) {
+        return Phase::Aqueous;
+    }
+    if let Some(sub) = substances::best_by_formula(&canon, None) {
+        return sub.phase;
+    }
+    if let Some(el) = elements::by_symbol(&canon) {
+        return el.phase_stp;
+    }
+    Phase::Unknown
+}
+
+fn default_reactant_input(
+    formula: &str,
+    label: Option<String>,
+    substance_id: Option<String>,
+    phase: Phase,
+    molarity: Option<f64>,
+) -> ReactantInput {
+    let canon = engine::canonical_formula(formula);
+    let lookup = substance_id
+        .as_deref()
+        .and_then(substances::by_id)
+        .or_else(|| substances::best_by_formula(&canon, Some(phase)));
+
+    let resolved_label = label.unwrap_or_else(|| {
+        lookup
+            .map(|s| s.name.to_owned())
+            .unwrap_or_else(|| canon.clone())
+    });
+    let resolved_id = substance_id.or_else(|| lookup.map(|s| s.id.to_owned()));
+
+    if is_ionic(&canon) {
+        return ReactantInput {
+            formula: canon,
+            label: resolved_label,
+            substance_id: resolved_id,
+            phase,
+            amount: 1.0,
+            unit: QuantityUnit::Moles,
+            molarity: None,
+        };
+    }
+
+    if let Some(m) = molarity {
+        return ReactantInput {
+            formula: canon,
+            label: resolved_label,
+            substance_id: resolved_id,
+            phase: Phase::Aqueous,
+            amount: 100.0,
+            unit: QuantityUnit::Milliliters,
+            molarity: Some(m),
+        };
+    }
+
+    let (amount, unit, mol_opt) = match phase {
+        Phase::Aqueous => (100.0, QuantityUnit::Milliliters, Some(1.0)),
+        Phase::Solid => (5.0, QuantityUnit::Grams, None),
+        Phase::Liquid => {
+            if lookup.and_then(|s| s.density).is_some() {
+                (50.0, QuantityUnit::Milliliters, None)
+            } else {
+                (50.0, QuantityUnit::Grams, None)
+            }
+        }
+        Phase::Gas => (2.0, QuantityUnit::Liters, None),
+        Phase::Unknown => (1.0, QuantityUnit::Moles, None),
+    };
+
+    ReactantInput {
+        formula: canon,
+        label: resolved_label,
+        substance_id: resolved_id,
+        phase,
+        amount,
+        unit,
+        molarity: mol_opt,
+    }
+}
+
+fn find_reactant_row<'a>(rows: &'a [SpeciesResult], canon: &str) -> Option<&'a SpeciesResult> {
+    let stripped = engine::strip_hydrate(canon);
+    rows.iter()
+        .find(|r| !r.is_product && engine::canonical_formula(&r.formula) == canon)
+        .or_else(|| {
+            rows.iter().find(|r| {
+                !r.is_product && engine::strip_hydrate(&engine::canonical_formula(&r.formula)) == stripped
+            })
+        })
+}
+
+fn find_matching_curated(eq: &BalancedEquation) -> Option<&'static ReactionDef> {
+    let mut lhs: Vec<String> = eq
+        .reactants
+        .iter()
+        .map(|t| engine::canonical_formula(&t.formula))
+        .collect();
+    let mut rhs: Vec<String> = eq
+        .products
+        .iter()
+        .map(|t| engine::canonical_formula(&t.formula))
+        .collect();
+    lhs.sort();
+    rhs.sort();
+
+    reactions::REACTIONS.iter().find(|rxn| {
+        if rxn.reactants.len() != lhs.len() || rxn.products.len() != rhs.len() {
+            return false;
+        }
+        let mut r_lhs: Vec<String> = rxn
+            .reactants
+            .iter()
+            .map(|(f, _)| engine::canonical_formula(f))
+            .collect();
+        let mut r_rhs: Vec<String> = rxn
+            .products
+            .iter()
+            .map(|(f, _)| engine::canonical_formula(f))
+            .collect();
+        r_lhs.sort();
+        r_rhs.sort();
+        r_lhs == lhs && r_rhs == rhs
+    })
+}
+
+fn preview_moles(inp: &ReactantInput, temp_c: f64, pressure_atm: f64) -> Option<f64> {
+    if !inp.amount.is_finite() || inp.amount < 0.0 {
+        return None;
+    }
+    let parsed = engine::parse_formula(&inp.formula).ok()?;
+    match inp.unit {
+        QuantityUnit::Moles => Some(inp.amount),
+        QuantityUnit::Grams => (parsed.molar_mass > 0.0).then_some(inp.amount / parsed.molar_mass),
+        QuantityUnit::Milliliters | QuantityUnit::Liters => {
+            let vol_l = if inp.unit == QuantityUnit::Milliliters {
+                inp.amount / 1000.0
+            } else {
+                inp.amount
+            };
+            let sub = inp
+                .substance_id
+                .as_deref()
+                .and_then(substances::by_id)
+                .or_else(|| substances::best_by_formula(&parsed.canonical, Some(inp.phase)));
+            if let Some(m) = inp.molarity.or_else(|| sub.and_then(|s| s.molarity)) {
+                Some(m * vol_l)
+            } else if inp.phase == Phase::Gas {
+                let t_k = (temp_c + 273.15).max(1.0);
+                let p = pressure_atm.max(1e-4);
+                Some(p * vol_l / (R_ATM * t_k))
+            } else if let Some(d) = sub.and_then(|s| s.density) {
+                (parsed.molar_mass > 0.0).then_some((vol_l * 1000.0 * d) / parsed.molar_mass)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn format_term_with_phase(formula: &str, phase: Phase) -> String {
+    if phase == Phase::Unknown {
+        formula.to_owned()
+    } else {
+        format!("{formula}({})", phase.code())
+    }
+}
+
+fn format_def_plain(rxn: &ReactionDef) -> String {
+    let join_side = |items: &[(&str, &str)]| {
+        items
+            .iter()
+            .map(|(f, p)| {
+                if p.is_empty() {
+                    (*f).to_owned()
+                } else {
+                    format!("{f}({p})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" + ")
+    };
+    let arrow = if rxn.reversible { " ⇌ " } else { " → " };
+    format!("{}{arrow}{}", join_side(rxn.reactants), join_side(rxn.products))
+}
+
+fn find_arrow_span(eq: &str) -> Option<(usize, usize)> {
+    for arrow in ["<=>", "<->", "-->", "->", "=>", "⇌", "→", "="] {
+        if let Some(pos) = eq.find(arrow) {
+            return Some((pos, pos + arrow.len()));
+        }
+    }
+    None
+}
+
+fn append_equation_term(eq: &mut String, term: &str, to_products: bool) -> bool {
+    let target_canon = engine::canonical_formula(term);
+    if let Ok(parsed) = engine::parse_equation(eq) {
+        let side = if to_products {
+            &parsed.products
+        } else {
+            &parsed.reactants
+        };
+        if side.iter().any(|t| t.canonical == target_canon) {
+            return false;
+        }
+    }
+
+    if let Some((start, end)) = find_arrow_span(eq) {
+        let lhs = eq[..start].trim();
+        let arrow = eq[start..end].trim();
+        let rhs = eq[end..].trim();
+        if to_products {
+            let new_rhs = if rhs.is_empty() {
+                term.to_owned()
+            } else {
+                format!("{rhs} + {term}")
+            };
+            *eq = format!("{lhs} {arrow} {new_rhs}");
+        } else {
+            let new_lhs = if lhs.is_empty() {
+                term.to_owned()
+            } else {
+                format!("{lhs} + {term}")
+            };
+            *eq = format!("{new_lhs} {arrow} {rhs}");
+        }
+    } else {
+        let cur = eq.trim();
+        if to_products {
+            *eq = if cur.is_empty() {
+                format!(" -> {term}")
+            } else {
+                format!("{cur} -> {term}")
+            };
+        } else if cur.is_empty() {
+            *eq = term.to_owned();
+        } else {
+            *eq = format!("{cur} + {term}");
+        }
+    }
+    true
+}
+
+fn format_volume(liters: f64) -> String {
+    if liters < 0.001 && liters > 0.0 {
+        format!("{:.3} mL", liters * 1000.0)
+    } else if liters < 1.0 {
+        format!("{:.1} mL", liters * 1000.0)
+    } else {
+        format!("{liters:.2} L")
+    }
+}
+
+fn format_volume_opt(vol: Option<f64>) -> String {
+    match vol {
+        Some(v) if v.is_finite() => format_volume(v.max(0.0)),
+        _ => "—".to_owned(),
+    }
+}
+
+fn format_compact(v: f64) -> String {
+    let a = v.abs();
+    if a < 1e-9 {
+        "0".to_owned()
+    } else if a >= 1000.0 {
+        format!("{v:.0}")
+    } else if a >= 100.0 {
+        format!("{v:.1}")
+    } else if a >= 1.0 {
+        trim_trailing_zeros(format!("{v:.2}"))
+    } else if a >= 0.01 {
+        trim_trailing_zeros(format!("{v:.3}"))
+    } else {
+        format!("{v:.2e}")
+    }
+}
+
+fn trim_trailing_zeros(mut s: String) -> String {
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    s
+}
+
+fn format_charge(charge: i32) -> String {
+    match charge {
+        1 => "+".to_owned(),
+        -1 => "-".to_owned(),
+        c if c > 1 => format!("{c}+"),
+        c => format!("{}-", c.unsigned_abs()),
+    }
+}
+
+fn nice_ceil(value: f64) -> f64 {
+    if !value.is_finite() || value <= 0.0 {
+        return 1.0;
+    }
+    let exp = value.log10().floor();
+    let base = 10.0_f64.powf(exp);
+    let frac = value / base;
+    let nice = if frac <= 1.0 {
+        1.0
+    } else if frac <= 2.0 {
+        2.0
+    } else if frac <= 2.5 {
+        2.5
+    } else if frac <= 4.0 {
+        4.0
+    } else if frac <= 5.0 {
+        5.0
+    } else if frac <= 8.0 {
+        8.0
+    } else {
+        10.0
+    };
+    nice * base
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut iter = s.chars();
+    let collected: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() && max_chars > 1 {
+        let prefix: String = collected.chars().take(max_chars - 1).collect();
+        format!("{prefix}…")
+    } else {
+        collected
+    }
+}
