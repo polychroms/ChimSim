@@ -1,4 +1,4 @@
-//! Shared community PostgreSQL substance/solution client and local cache.
+//! Shared community PostgreSQL substance/solution client, auth sessions, and local cache.
 //! Desktop downloads on demand (`ureq`, works in both `-ai` and `-no-ai` builds) and caches
 //! locally; WebAssembly automatically fetches `./api/substances` on startup.
 
@@ -15,10 +15,33 @@ pub const DEFAULT_NATIVE_SERVER_URL: &str = match option_env!("CHIMSIM_SERVER_UR
     None => "http://nasulica.cockatoo-cat.ts.net:8091",
 };
 
+pub const DEFAULT_DAILY_LIMIT: usize = 50;
+
+fn default_daily_limit() -> usize {
+    DEFAULT_DAILY_LIMIT
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthSession {
+    pub token: String,
+    pub username: String,
+    #[serde(default)]
+    pub daily_used: usize,
+    #[serde(default = "default_daily_limit")]
+    pub daily_limit: usize,
+}
+
+impl AuthSession {
+    pub fn daily_remaining(&self) -> usize {
+        self.daily_limit.saturating_sub(self.daily_used)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommunityStatus {
     Idle,
     Syncing,
+    Authenticating,
     Publishing,
     Error(String),
 }
@@ -26,6 +49,8 @@ pub enum CommunityStatus {
 #[derive(Debug, Clone)]
 pub enum CommunityNotice {
     Synced { loaded: usize },
+    SignedIn { username: String },
+    SignedOut,
     Created { id: String, name: String },
     Error(String),
 }
@@ -77,6 +102,41 @@ pub struct CatalogListResponse {
     pub user_count: usize,
     #[serde(default)]
     pub items: Vec<WireSubstance>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSubstanceResponse {
+    #[serde(flatten)]
+    item: WireSubstance,
+    #[serde(default)]
+    daily_used: Option<usize>,
+    #[serde(default)]
+    daily_limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+struct AuthCredentials<'a> {
+    username: &'a str,
+    password: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthResponse {
+    token: String,
+    username: String,
+    #[serde(default)]
+    daily_used: usize,
+    #[serde(default = "default_daily_limit")]
+    daily_limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct MeResponse {
+    username: String,
+    #[serde(default)]
+    daily_used: usize,
+    #[serde(default = "default_daily_limit")]
+    daily_limit: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -139,6 +199,25 @@ fn convert_wire_batch(items: Vec<WireSubstance>) -> Vec<Substance> {
     items.into_iter().filter_map(WireSubstance::into_substance).collect()
 }
 
+fn extract_api_error(body: &str, status: u16) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(d) = v.get("detail").or_else(|| v.get("error")).and_then(|x| x.as_str()) {
+            return d.to_owned();
+        }
+        if let Some(arr) = v.get("detail").and_then(|x| x.as_array()) {
+            if let Some(msg) = arr.first().and_then(|x| x.get("msg")).and_then(|x| x.as_str()) {
+                return msg.to_owned();
+            }
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}: {trimmed}")
+    }
+}
+
 pub fn endpoint_url(server_url: &str, path: &str) -> Result<String, String> {
     let trimmed = server_url.trim().trim_end_matches('/');
     #[cfg(target_arch = "wasm32")]
@@ -172,7 +251,7 @@ mod imp {
     use std::fs::{self, File};
     use std::io::BufWriter;
     use std::path::PathBuf;
-    use std::sync::mpsc::{self, Receiver, TryRecvError};
+    use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
     use std::thread;
     use std::time::Duration;
 
@@ -182,19 +261,28 @@ mod imp {
             total: usize,
             user_count: usize,
         },
+        Authed(AuthSession),
+        Refreshed(AuthSession),
+        SessionInvalid,
         Created {
             item: WireSubstance,
+            daily_used: Option<usize>,
+            daily_limit: Option<usize>,
         },
+        Unauthorized(String),
         Error(String),
     }
 
     pub struct CommunityManager {
         pub server_url: String,
         cache_path: PathBuf,
+        auth_path: PathBuf,
+        auth: Option<AuthSession>,
         status: CommunityStatus,
         server_total: Option<usize>,
         server_user_count: Option<usize>,
-        rx: Option<Receiver<Ev>>,
+        tx: Sender<Ev>,
+        rx: Receiver<Ev>,
         notice_queue: Vec<CommunityNotice>,
     }
 
@@ -210,30 +298,44 @@ mod imp {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_NATIVE_SERVER_URL.to_owned());
-            let cache_path = resolve_cache_file();
+            let dir = resolve_cache_dir();
+            let cache_path = dir.join("community_substances.json");
+            let auth_path = dir.join("community_auth.json");
             if let Some(cached) = load_cache_file(&cache_path) {
                 let converted = convert_wire_batch(cached);
                 substances::replace_community(converted);
             }
+            let auth = load_auth_file(&auth_path);
+            let (tx, rx) = mpsc::channel();
             Self {
                 server_url,
                 cache_path,
+                auth_path,
+                auth,
                 status: CommunityStatus::Idle,
                 server_total: None,
                 server_user_count: None,
-                rx: None,
+                tx,
+                rx,
                 notice_queue: Vec::new(),
             }
         }
 
         pub fn ensure_started(&mut self, _ctx: &egui::Context) {}
 
+        pub fn auth(&self) -> Option<&AuthSession> {
+            self.auth.as_ref()
+        }
+
         pub fn status(&self) -> &CommunityStatus {
             &self.status
         }
 
         pub fn is_busy(&self) -> bool {
-            matches!(self.status, CommunityStatus::Syncing | CommunityStatus::Publishing)
+            matches!(
+                self.status,
+                CommunityStatus::Syncing | CommunityStatus::Authenticating | CommunityStatus::Publishing
+            )
         }
 
         pub fn cache_path(&self) -> Option<&Path> {
@@ -257,15 +359,13 @@ mod imp {
                 }
             };
             self.status = CommunityStatus::Syncing;
-            let (tx, rx) = mpsc::channel();
-            self.rx = Some(rx);
+            let tx = self.tx.clone();
             let cache_path = self.cache_path.clone();
             let repaint = ctx.clone();
             thread::Builder::new()
                 .name("chimsim-db-sync".to_owned())
                 .spawn(move || {
-                    let res = fetch_all(&url);
-                    match res {
+                    match fetch_all(&url) {
                         Ok(resp) => {
                             let _ = save_cache_file(&cache_path, &resp.items);
                             let _ = tx.send(Ev::Synced {
@@ -283,10 +383,120 @@ mod imp {
                 .ok();
         }
 
+        pub fn register(&mut self, username: String, password: String, ctx: &egui::Context) {
+            self.submit_auth("/api/auth/register", username, password, ctx);
+        }
+
+        pub fn login(&mut self, username: String, password: String, ctx: &egui::Context) {
+            self.submit_auth("/api/auth/login", username, password, ctx);
+        }
+
+        fn submit_auth(
+            &mut self,
+            path: &str,
+            username: String,
+            password: String,
+            ctx: &egui::Context,
+        ) {
+            if self.is_busy() {
+                return;
+            }
+            let url = match endpoint_url(&self.server_url, path) {
+                Ok(u) => u,
+                Err(msg) => {
+                    self.status = CommunityStatus::Error(msg.clone());
+                    self.notice_queue.push(CommunityNotice::Error(msg));
+                    return;
+                }
+            };
+            self.status = CommunityStatus::Authenticating;
+            let tx = self.tx.clone();
+            let auth_path = self.auth_path.clone();
+            let repaint = ctx.clone();
+            thread::Builder::new()
+                .name("chimsim-db-auth".to_owned())
+                .spawn(move || {
+                    match post_auth(&url, username.trim(), &password) {
+                        Ok(session) => {
+                            let _ = save_auth_file(&auth_path, &session);
+                            let _ = tx.send(Ev::Authed(session));
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Ev::Error(err));
+                        }
+                    }
+                    repaint.request_repaint();
+                })
+                .ok();
+        }
+
+        pub fn refresh_auth(&mut self, ctx: &egui::Context) {
+            let Some(session) = self.auth.clone() else {
+                return;
+            };
+            let Ok(url) = endpoint_url(&self.server_url, "/api/auth/me") else {
+                return;
+            };
+            let tx = self.tx.clone();
+            let auth_path = self.auth_path.clone();
+            let repaint = ctx.clone();
+            thread::Builder::new()
+                .name("chimsim-db-me".to_owned())
+                .spawn(move || {
+                    match fetch_me(&url, &session.token) {
+                        Ok(me) => {
+                            let updated = AuthSession {
+                                token: session.token,
+                                username: me.username,
+                                daily_used: me.daily_used,
+                                daily_limit: me.daily_limit,
+                            };
+                            let _ = save_auth_file(&auth_path, &updated);
+                            let _ = tx.send(Ev::Refreshed(updated));
+                        }
+                        Err(MeErr::Unauthorized) => {
+                            let _ = fs::remove_file(&auth_path);
+                            let _ = tx.send(Ev::SessionInvalid);
+                        }
+                        Err(MeErr::Network) => {}
+                    }
+                    repaint.request_repaint();
+                })
+                .ok();
+        }
+
+        pub fn logout(&mut self, ctx: &egui::Context) {
+            let prev = self.auth.take();
+            let _ = fs::remove_file(&self.auth_path);
+            if !self.is_busy() {
+                self.status = CommunityStatus::Idle;
+            }
+            self.notice_queue.push(CommunityNotice::SignedOut);
+            if let (Some(sess), Ok(url)) = (prev, endpoint_url(&self.server_url, "/api/auth/logout")) {
+                let repaint = ctx.clone();
+                thread::Builder::new()
+                    .name("chimsim-db-logout".to_owned())
+                    .spawn(move || {
+                        let _ = http_agent()
+                            .post(&url)
+                            .header("Authorization", &format!("Bearer {}", sess.token))
+                            .send_empty();
+                        repaint.request_repaint();
+                    })
+                    .ok();
+            }
+        }
+
         pub fn create_substance(&mut self, payload: CreateSubstancePayload, ctx: &egui::Context) {
             if self.is_busy() {
                 return;
             }
+            let Some(token) = self.auth.as_ref().map(|a| a.token.clone()) else {
+                let msg = "Sign in required to publish custom substances.".to_owned();
+                self.status = CommunityStatus::Error(msg.clone());
+                self.notice_queue.push(CommunityNotice::Error(msg));
+                return;
+            };
             let url = match endpoint_url(&self.server_url, "/api/substances") {
                 Ok(u) => u,
                 Err(msg) => {
@@ -296,19 +506,27 @@ mod imp {
                 }
             };
             self.status = CommunityStatus::Publishing;
-            let (tx, rx) = mpsc::channel();
-            self.rx = Some(rx);
+            let tx = self.tx.clone();
             let cache_path = self.cache_path.clone();
+            let auth_path = self.auth_path.clone();
             let repaint = ctx.clone();
             thread::Builder::new()
                 .name("chimsim-db-post".to_owned())
                 .spawn(move || {
-                    match post_substance(&url, &payload) {
-                        Ok(item) => {
-                            let _ = append_cache_file(&cache_path, &item);
-                            let _ = tx.send(Ev::Created { item });
+                    match post_substance(&url, &payload, &token) {
+                        Ok(resp) => {
+                            let _ = append_cache_file(&cache_path, &resp.item);
+                            let _ = tx.send(Ev::Created {
+                                item: resp.item,
+                                daily_used: resp.daily_used,
+                                daily_limit: resp.daily_limit,
+                            });
                         }
-                        Err(err) => {
+                        Err(PostErr::Unauthorized(msg)) => {
+                            let _ = fs::remove_file(&auth_path);
+                            let _ = tx.send(Ev::Unauthorized(msg));
+                        }
+                        Err(PostErr::Other(err)) => {
                             let _ = tx.send(Ev::Error(err));
                         }
                     }
@@ -328,61 +546,84 @@ mod imp {
         }
 
         pub fn poll(&mut self) -> Vec<CommunityNotice> {
-            let mut disconnected = false;
-            let mut evs = Vec::new();
-            if let Some(rx) = &self.rx {
-                loop {
-                    match rx.try_recv() {
-                        Ok(ev) => evs.push(ev),
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            disconnected = true;
-                            break;
+            loop {
+                match self.rx.try_recv() {
+                    Ok(ev) => match ev {
+                        Ev::Synced {
+                            items,
+                            total,
+                            user_count,
+                        } => {
+                            let converted = convert_wire_batch(items);
+                            let loaded = substances::replace_community(converted);
+                            self.server_total = Some(total);
+                            self.server_user_count = Some(user_count);
+                            self.status = CommunityStatus::Idle;
+                            self.notice_queue.push(CommunityNotice::Synced { loaded });
                         }
-                    }
-                }
-            }
-            if disconnected {
-                self.rx = None;
-            }
-            for ev in evs {
-                self.rx = None;
-                match ev {
-                    Ev::Synced {
-                        items,
-                        total,
-                        user_count,
-                    } => {
-                        let converted = convert_wire_batch(items);
-                        let loaded = substances::replace_community(converted);
-                        self.server_total = Some(total);
-                        self.server_user_count = Some(user_count);
-                        self.status = CommunityStatus::Idle;
-                        self.notice_queue.push(CommunityNotice::Synced { loaded });
-                    }
-                    Ev::Created { item } => {
-                        let id = item.id.clone();
-                        let name = item.name.clone();
-                        if let Some(sub) = item.into_substance() {
-                            substances::upsert_community(sub);
-                            if let Some(t) = self.server_total.as_mut() {
-                                *t += 1;
-                            }
-                            if let Some(u) = self.server_user_count.as_mut() {
-                                *u += 1;
-                            }
+                        Ev::Authed(session) => {
+                            let username = session.username.clone();
+                            self.auth = Some(session);
+                            self.status = CommunityStatus::Idle;
+                            self.notice_queue.push(CommunityNotice::SignedIn { username });
                         }
-                        self.status = CommunityStatus::Idle;
-                        self.notice_queue.push(CommunityNotice::Created { id, name });
-                    }
-                    Ev::Error(msg) => {
-                        self.status = CommunityStatus::Error(msg.clone());
-                        self.notice_queue.push(CommunityNotice::Error(msg));
-                    }
+                        Ev::Refreshed(session) => {
+                            self.auth = Some(session);
+                        }
+                        Ev::SessionInvalid => {
+                            self.auth = None;
+                        }
+                        Ev::Created {
+                            item,
+                            daily_used,
+                            daily_limit,
+                        } => {
+                            let id = item.id.clone();
+                            let name = item.name.clone();
+                            if let Some(sub) = item.into_substance() {
+                                substances::upsert_community(sub);
+                                if let Some(t) = self.server_total.as_mut() {
+                                    *t += 1;
+                                }
+                                if let Some(u) = self.server_user_count.as_mut() {
+                                    *u += 1;
+                                }
+                            }
+                            if let Some(auth) = self.auth.as_mut() {
+                                auth.daily_used = daily_used.unwrap_or(auth.daily_used + 1);
+                                if let Some(lim) = daily_limit {
+                                    auth.daily_limit = lim;
+                                }
+                                let _ = save_auth_file(&self.auth_path, auth);
+                            }
+                            self.status = CommunityStatus::Idle;
+                            self.notice_queue.push(CommunityNotice::Created { id, name });
+                        }
+                        Ev::Unauthorized(msg) => {
+                            self.auth = None;
+                            self.status = CommunityStatus::Error(msg.clone());
+                            self.notice_queue.push(CommunityNotice::Error(msg));
+                        }
+                        Ev::Error(msg) => {
+                            self.status = CommunityStatus::Error(msg.clone());
+                            self.notice_queue.push(CommunityNotice::Error(msg));
+                        }
+                    },
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                 }
             }
             std::mem::take(&mut self.notice_queue)
         }
+    }
+
+    enum PostErr {
+        Unauthorized(String),
+        Other(String),
+    }
+
+    enum MeErr {
+        Unauthorized,
+        Network,
     }
 
     fn http_agent() -> ureq::Agent {
@@ -411,67 +652,107 @@ mod imp {
             .read_to_string()
             .map_err(|e| format!("Failed reading server response: {e}"))?;
         if status >= 400 {
-            return Err(format!("Server HTTP {status}: {}", text.trim()));
+            return Err(extract_api_error(&text, status));
         }
         serde_json::from_str(&text).map_err(|e| format!("Invalid substance JSON from server: {e}"))
     }
 
-    fn post_substance(url: &str, payload: &CreateSubstancePayload) -> Result<WireSubstance, String> {
-        let body = serde_json::to_string(payload)
-            .map_err(|e| format!("Failed encoding substance JSON: {e}"))?;
+    fn post_auth(url: &str, username: &str, password: &str) -> Result<AuthSession, String> {
+        let body = serde_json::to_string(&AuthCredentials { username, password })
+            .map_err(|e| format!("Failed encoding credentials: {e}"))?;
         let mut resp = http_agent()
             .post(url)
             .header("Content-Type", "application/json")
             .send(body)
-            .map_err(|e| format!("Failed submitting substance to server: {e}"))?;
+            .map_err(|e| format!("Failed connecting to auth server: {e}"))?;
         let status = resp.status().as_u16();
         let text = resp
             .body_mut()
             .read_to_string()
-            .map_err(|e| format!("Failed reading server response: {e}"))?;
+            .map_err(|e| format!("Failed reading auth response: {e}"))?;
         if status >= 400 {
-            return Err(extract_error(&text, status));
+            return Err(extract_api_error(&text, status));
         }
-        serde_json::from_str(&text).map_err(|e| format!("Invalid created substance JSON: {e}"))
+        let parsed: AuthResponse =
+            serde_json::from_str(&text).map_err(|e| format!("Invalid auth response: {e}"))?;
+        Ok(AuthSession {
+            token: parsed.token,
+            username: parsed.username,
+            daily_used: parsed.daily_used,
+            daily_limit: parsed.daily_limit,
+        })
     }
 
-    fn extract_error(body: &str, status: u16) -> String {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
-            if let Some(d) = v.get("detail").or_else(|| v.get("error")).and_then(|x| x.as_str()) {
-                return format!("HTTP {status}: {d}");
-            }
+    fn fetch_me(url: &str, token: &str) -> Result<MeResponse, MeErr> {
+        let mut resp = http_agent()
+            .get(url)
+            .header("Authorization", &format!("Bearer {token}"))
+            .call()
+            .map_err(|_| MeErr::Network)?;
+        let status = resp.status().as_u16();
+        if status == 401 {
+            return Err(MeErr::Unauthorized);
         }
-        format!("HTTP {status}: {}", body.trim())
+        if status >= 400 {
+            return Err(MeErr::Network);
+        }
+        let text = resp.body_mut().read_to_string().map_err(|_| MeErr::Network)?;
+        serde_json::from_str(&text).map_err(|_| MeErr::Network)
+    }
+
+    fn post_substance(
+        url: &str,
+        payload: &CreateSubstancePayload,
+        token: &str,
+    ) -> Result<CreateSubstanceResponse, PostErr> {
+        let body = serde_json::to_string(payload)
+            .map_err(|e| PostErr::Other(format!("Failed encoding substance JSON: {e}")))?;
+        let mut resp = http_agent()
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Authorization", &format!("Bearer {token}"))
+            .send(body)
+            .map_err(|e| PostErr::Other(format!("Failed submitting substance to server: {e}")))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| PostErr::Other(format!("Failed reading server response: {e}")))?;
+        if status == 401 {
+            return Err(PostErr::Unauthorized(extract_api_error(&text, status)));
+        }
+        if status >= 400 {
+            return Err(PostErr::Other(extract_api_error(&text, status)));
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| PostErr::Other(format!("Invalid created substance JSON: {e}")))
     }
 
     fn env_non_empty(key: &str) -> Option<OsString> {
         std::env::var_os(key).filter(|v| !v.is_empty())
     }
 
-    fn resolve_cache_file() -> PathBuf {
-        let dir = {
-            #[cfg(target_os = "macos")]
-            {
-                env_non_empty("HOME")
-                    .map(|h| PathBuf::from(h).join("Library/Caches/chimsim"))
-                    .unwrap_or_else(|| PathBuf::from(".chimsim"))
-            }
-            #[cfg(target_os = "windows")]
-            {
-                env_non_empty("LOCALAPPDATA")
-                    .or_else(|| env_non_empty("USERPROFILE").map(|p| PathBuf::from(p).join("AppData/Local").into()))
-                    .map(|p| PathBuf::from(p).join("chimsim"))
-                    .unwrap_or_else(|| PathBuf::from(".chimsim"))
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                env_non_empty("XDG_CACHE_HOME")
-                    .map(|x| PathBuf::from(x).join("chimsim"))
-                    .or_else(|| env_non_empty("HOME").map(|h| PathBuf::from(h).join(".cache/chimsim")))
-                    .unwrap_or_else(|| PathBuf::from(".chimsim"))
-            }
-        };
-        dir.join("community_substances.json")
+    fn resolve_cache_dir() -> PathBuf {
+        #[cfg(target_os = "macos")]
+        {
+            env_non_empty("HOME")
+                .map(|h| PathBuf::from(h).join("Library/Caches/chimsim"))
+                .unwrap_or_else(|| PathBuf::from(".chimsim"))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            env_non_empty("LOCALAPPDATA")
+                .or_else(|| env_non_empty("USERPROFILE").map(|p| PathBuf::from(p).join("AppData/Local").into()))
+                .map(|p| PathBuf::from(p).join("chimsim"))
+                .unwrap_or_else(|| PathBuf::from(".chimsim"))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            env_non_empty("XDG_CACHE_HOME")
+                .map(|x| PathBuf::from(x).join("chimsim"))
+                .or_else(|| env_non_empty("HOME").map(|h| PathBuf::from(h).join(".cache/chimsim")))
+                .unwrap_or_else(|| PathBuf::from(".chimsim"))
+        }
     }
 
     fn load_cache_file(path: &Path) -> Option<Vec<WireSubstance>> {
@@ -498,6 +779,33 @@ mod imp {
         items.insert(0, item.clone());
         save_cache_file(path, &items)
     }
+
+    fn load_auth_file(path: &Path) -> Option<AuthSession> {
+        let data = fs::read_to_string(path).ok()?;
+        let sess: AuthSession = serde_json::from_str(&data).ok()?;
+        if sess.token.trim().is_empty() || sess.username.trim().is_empty() {
+            return None;
+        }
+        Some(sess)
+    }
+
+    fn save_auth_file(path: &Path, session: &AuthSession) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp = path.with_extension("auth.part");
+        {
+            let file = File::create(&tmp).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            }
+            let writer = BufWriter::new(file);
+            serde_json::to_writer(writer, session).map_err(|e| e.to_string())?;
+        }
+        fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -514,8 +822,11 @@ mod imp {
     use wasm_bindgen::JsValue;
     use wasm_bindgen_futures::JsFuture;
 
+    const AUTH_STORAGE_KEY: &str = "chimsim_auth_v1";
+
     struct Shared {
         started: bool,
+        auth: Option<AuthSession>,
         status: CommunityStatus,
         server_total: Option<usize>,
         server_user_count: Option<usize>,
@@ -525,6 +836,7 @@ mod imp {
     pub struct CommunityManager {
         pub server_url: String,
         shared: Rc<RefCell<Shared>>,
+        auth_snap: Option<AuthSession>,
         status_snap: CommunityStatus,
         server_total_snap: Option<usize>,
         server_user_snap: Option<usize>,
@@ -538,15 +850,18 @@ mod imp {
 
     impl CommunityManager {
         pub fn new() -> Self {
+            let auth = load_auth_storage();
             Self {
                 server_url: String::new(),
                 shared: Rc::new(RefCell::new(Shared {
                     started: false,
+                    auth: auth.clone(),
                     status: CommunityStatus::Idle,
                     server_total: None,
                     server_user_count: None,
                     notices: Vec::new(),
                 })),
+                auth_snap: auth,
                 status_snap: CommunityStatus::Idle,
                 server_total_snap: None,
                 server_user_snap: None,
@@ -562,6 +877,11 @@ mod imp {
                 st.started = true;
             }
             self.sync_catalog(ctx);
+            self.refresh_auth(ctx);
+        }
+
+        pub fn auth(&self) -> Option<&AuthSession> {
+            self.auth_snap.as_ref()
         }
 
         pub fn status(&self) -> &CommunityStatus {
@@ -571,7 +891,7 @@ mod imp {
         pub fn is_busy(&self) -> bool {
             matches!(
                 self.status_snap,
-                CommunityStatus::Syncing | CommunityStatus::Publishing
+                CommunityStatus::Syncing | CommunityStatus::Authenticating | CommunityStatus::Publishing
             )
         }
 
@@ -622,10 +942,117 @@ mod imp {
             });
         }
 
+        pub fn register(&mut self, username: String, password: String, ctx: &egui::Context) {
+            self.submit_auth("/api/auth/register", username, password, ctx);
+        }
+
+        pub fn login(&mut self, username: String, password: String, ctx: &egui::Context) {
+            self.submit_auth("/api/auth/login", username, password, ctx);
+        }
+
+        fn submit_auth(
+            &mut self,
+            path: &str,
+            username: String,
+            password: String,
+            ctx: &egui::Context,
+        ) {
+            if self.is_busy() {
+                return;
+            }
+            let url = match endpoint_url(&self.server_url, path) {
+                Ok(u) => u,
+                Err(e) => {
+                    self.shared.borrow_mut().status = CommunityStatus::Error(e.clone());
+                    self.shared.borrow_mut().notices.push(CommunityNotice::Error(e));
+                    return;
+                }
+            };
+            self.shared.borrow_mut().status = CommunityStatus::Authenticating;
+            self.status_snap = CommunityStatus::Authenticating;
+            let shared = Rc::clone(&self.shared);
+            let repaint = ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let res = post_auth_wasm(&url, username.trim(), &password).await;
+                {
+                    let mut st = shared.borrow_mut();
+                    match res {
+                        Ok(session) => {
+                            save_auth_storage(&session);
+                            let uname = session.username.clone();
+                            st.auth = Some(session);
+                            st.status = CommunityStatus::Idle;
+                            st.notices.push(CommunityNotice::SignedIn { username: uname });
+                        }
+                        Err(err) => {
+                            st.status = CommunityStatus::Error(err.clone());
+                            st.notices.push(CommunityNotice::Error(err));
+                        }
+                    }
+                }
+                repaint.request_repaint();
+            });
+        }
+
+        pub fn refresh_auth(&mut self, ctx: &egui::Context) {
+            let Some(session) = self.shared.borrow().auth.clone() else {
+                return;
+            };
+            let Ok(url) = endpoint_url(&self.server_url, "/api/auth/me") else {
+                return;
+            };
+            let shared = Rc::clone(&self.shared);
+            let repaint = ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                match fetch_me_wasm(&url, &session.token).await {
+                    Ok(me) => {
+                        let updated = AuthSession {
+                            token: session.token,
+                            username: me.username,
+                            daily_used: me.daily_used,
+                            daily_limit: me.daily_limit,
+                        };
+                        save_auth_storage(&updated);
+                        shared.borrow_mut().auth = Some(updated);
+                    }
+                    Err(true) => {
+                        clear_auth_storage();
+                        shared.borrow_mut().auth = None;
+                    }
+                    Err(false) => {}
+                }
+                repaint.request_repaint();
+            });
+        }
+
+        pub fn logout(&mut self, ctx: &egui::Context) {
+            let prev = self.shared.borrow_mut().auth.take();
+            self.auth_snap = None;
+            clear_auth_storage();
+            if !self.is_busy() {
+                self.shared.borrow_mut().status = CommunityStatus::Idle;
+                self.status_snap = CommunityStatus::Idle;
+            }
+            self.shared.borrow_mut().notices.push(CommunityNotice::SignedOut);
+            if let (Some(sess), Ok(url)) = (prev, endpoint_url(&self.server_url, "/api/auth/logout")) {
+                let repaint = ctx.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let _ = post_logout_wasm(&url, &sess.token).await;
+                    repaint.request_repaint();
+                });
+            }
+        }
+
         pub fn create_substance(&mut self, payload: CreateSubstancePayload, ctx: &egui::Context) {
             if self.is_busy() {
                 return;
             }
+            let Some(token) = self.shared.borrow().auth.as_ref().map(|a| a.token.clone()) else {
+                let msg = "Sign in required to publish custom substances.".to_owned();
+                self.shared.borrow_mut().status = CommunityStatus::Error(msg.clone());
+                self.shared.borrow_mut().notices.push(CommunityNotice::Error(msg));
+                return;
+            };
             let url = match endpoint_url(&self.server_url, "/api/substances") {
                 Ok(u) => u,
                 Err(e) => {
@@ -639,14 +1066,14 @@ mod imp {
             let shared = Rc::clone(&self.shared);
             let repaint = ctx.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let res = post_substance_wasm(&url, &payload).await;
+                let res = post_substance_wasm(&url, &payload, &token).await;
                 {
                     let mut st = shared.borrow_mut();
                     match res {
-                        Ok(item) => {
-                            let id = item.id.clone();
-                            let name = item.name.clone();
-                            if let Some(sub) = item.into_substance() {
+                        Ok(resp) => {
+                            let id = resp.item.id.clone();
+                            let name = resp.item.name.clone();
+                            if let Some(sub) = resp.item.into_substance() {
                                 substances::upsert_community(sub);
                                 if let Some(t) = st.server_total.as_mut() {
                                     *t += 1;
@@ -655,10 +1082,21 @@ mod imp {
                                     *u += 1;
                                 }
                             }
+                            if let Some(auth) = st.auth.as_mut() {
+                                auth.daily_used = resp.daily_used.unwrap_or(auth.daily_used + 1);
+                                if let Some(lim) = resp.daily_limit {
+                                    auth.daily_limit = lim;
+                                }
+                                save_auth_storage(auth);
+                            }
                             st.status = CommunityStatus::Idle;
                             st.notices.push(CommunityNotice::Created { id, name });
                         }
-                        Err(err) => {
+                        Err((is_unauth, err)) => {
+                            if is_unauth {
+                                clear_auth_storage();
+                                st.auth = None;
+                            }
                             st.status = CommunityStatus::Error(err.clone());
                             st.notices.push(CommunityNotice::Error(err));
                         }
@@ -672,10 +1110,35 @@ mod imp {
 
         pub fn poll(&mut self) -> Vec<CommunityNotice> {
             let mut st = self.shared.borrow_mut();
+            self.auth_snap = st.auth.clone();
             self.status_snap = st.status.clone();
             self.server_total_snap = st.server_total;
             self.server_user_snap = st.server_user_count;
             std::mem::take(&mut st.notices)
+        }
+    }
+
+    fn load_auth_storage() -> Option<AuthSession> {
+        let storage = web_sys::window()?.local_storage().ok()??;
+        let raw = storage.get_item(AUTH_STORAGE_KEY).ok()??;
+        let sess: AuthSession = serde_json::from_str(&raw).ok()?;
+        if sess.token.trim().is_empty() || sess.username.trim().is_empty() {
+            return None;
+        }
+        Some(sess)
+    }
+
+    fn save_auth_storage(session: &AuthSession) {
+        if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok()).flatten() {
+            if let Ok(raw) = serde_json::to_string(session) {
+                let _ = storage.set_item(AUTH_STORAGE_KEY, &raw);
+            }
+        }
+    }
+
+    fn clear_auth_storage() {
+        if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok()).flatten() {
+            let _ = storage.remove_item(AUTH_STORAGE_KEY);
         }
     }
 
@@ -691,16 +1154,18 @@ mod imp {
             .map_err(js_err)?;
         let text = text_val.as_string().unwrap_or_default();
         if !resp.ok() {
-            return Err(format!("HTTP {status}: {}", text.trim()));
+            return Err(extract_api_error(&text, status));
         }
         serde_json::from_str(&text).map_err(|e| format!("Invalid substance JSON: {e}"))
     }
 
-    async fn post_substance_wasm(
+    async fn post_auth_wasm(
         url: &str,
-        payload: &CreateSubstancePayload,
-    ) -> Result<WireSubstance, String> {
-        let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+        username: &str,
+        password: &str,
+    ) -> Result<AuthSession, String> {
+        let body = serde_json::to_string(&AuthCredentials { username, password })
+            .map_err(|e| e.to_string())?;
         let opts = web_sys::RequestInit::new();
         opts.set_method("POST");
         opts.set_mode(web_sys::RequestMode::SameOrigin);
@@ -721,9 +1186,97 @@ mod imp {
             .map_err(js_err)?;
         let text = text_val.as_string().unwrap_or_default();
         if !resp.ok() {
-            return Err(format!("HTTP {status}: {}", text.trim()));
+            return Err(extract_api_error(&text, status));
         }
-        serde_json::from_str(&text).map_err(|e| format!("Invalid created substance JSON: {e}"))
+        let parsed: AuthResponse =
+            serde_json::from_str(&text).map_err(|e| format!("Invalid auth JSON: {e}"))?;
+        Ok(AuthSession {
+            token: parsed.token,
+            username: parsed.username,
+            daily_used: parsed.daily_used,
+            daily_limit: parsed.daily_limit,
+        })
+    }
+
+    async fn fetch_me_wasm(url: &str, token: &str) -> Result<MeResponse, bool> {
+        let opts = web_sys::RequestInit::new();
+        opts.set_method("GET");
+        opts.set_mode(web_sys::RequestMode::SameOrigin);
+        let headers = web_sys::Headers::new().map_err(|_| false)?;
+        headers
+            .set("Authorization", &format!("Bearer {token}"))
+            .map_err(|_| false)?;
+        opts.set_headers(&headers);
+
+        let req = web_sys::Request::new_with_str_and_init(url, &opts).map_err(|_| false)?;
+        let window = web_sys::window().ok_or(false)?;
+        let resp_val = JsFuture::from(window.fetch_with_request(&req))
+            .await
+            .map_err(|_| false)?;
+        let resp: web_sys::Response = resp_val.dyn_into().map_err(|_| false)?;
+        if resp.status() == 401 {
+            return Err(true);
+        }
+        if !resp.ok() {
+            return Err(false);
+        }
+        let text_val = JsFuture::from(resp.text().map_err(|_| false)?)
+            .await
+            .map_err(|_| false)?;
+        let text = text_val.as_string().unwrap_or_default();
+        serde_json::from_str(&text).map_err(|_| false)
+    }
+
+    async fn post_logout_wasm(url: &str, token: &str) -> Result<(), String> {
+        let opts = web_sys::RequestInit::new();
+        opts.set_method("POST");
+        opts.set_mode(web_sys::RequestMode::SameOrigin);
+        let headers = web_sys::Headers::new().map_err(js_err)?;
+        headers
+            .set("Authorization", &format!("Bearer {token}"))
+            .map_err(js_err)?;
+        opts.set_headers(&headers);
+        let req = web_sys::Request::new_with_str_and_init(url, &opts).map_err(js_err)?;
+        let window = web_sys::window().ok_or_else(|| "No browser window".to_owned())?;
+        let _ = JsFuture::from(window.fetch_with_request(&req)).await;
+        Ok(())
+    }
+
+    async fn post_substance_wasm(
+        url: &str,
+        payload: &CreateSubstancePayload,
+        token: &str,
+    ) -> Result<CreateSubstanceResponse, (bool, String)> {
+        let body = serde_json::to_string(payload).map_err(|e| (false, e.to_string()))?;
+        let opts = web_sys::RequestInit::new();
+        opts.set_method("POST");
+        opts.set_mode(web_sys::RequestMode::SameOrigin);
+        opts.set_body(&JsValue::from_str(&body));
+        let headers = web_sys::Headers::new().map_err(|e| (false, js_err(e)))?;
+        headers
+            .set("Content-Type", "application/json")
+            .map_err(|e| (false, js_err(e)))?;
+        headers
+            .set("Authorization", &format!("Bearer {token}"))
+            .map_err(|e| (false, js_err(e)))?;
+        opts.set_headers(&headers);
+
+        let req = web_sys::Request::new_with_str_and_init(url, &opts).map_err(|e| (false, js_err(e)))?;
+        let window = web_sys::window().ok_or_else(|| (false, "No browser window".to_owned()))?;
+        let resp_val = JsFuture::from(window.fetch_with_request(&req))
+            .await
+            .map_err(|e| (false, js_err(e)))?;
+        let resp: web_sys::Response = resp_val.dyn_into().map_err(|e| (false, js_err(e)))?;
+        let status = resp.status();
+        let text_val = JsFuture::from(resp.text().map_err(|e| (false, js_err(e)))?)
+            .await
+            .map_err(|e| (false, js_err(e)))?;
+        let text = text_val.as_string().unwrap_or_default();
+        if !resp.ok() {
+            return Err((status == 401, extract_api_error(&text, status)));
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| (false, format!("Invalid created substance JSON: {e}")))
     }
 
     fn js_err(v: JsValue) -> String {
@@ -732,6 +1285,8 @@ mod imp {
             .unwrap_or_else(|| "Network request failed".to_owned())
     }
 }
+
+pub use imp::CommunityManager;
 
 #[cfg(test)]
 mod tests {
@@ -778,12 +1333,22 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_url_joins_cleanly() {
-        let u = endpoint_url("http://nasulica.cockatoo-cat.ts.net:8091/", "/api/substances")
+    fn endpoint_url_and_error_extraction() {
+        let u = endpoint_url("http://nasulica.cockatoo-cat.ts.net:8091/", "/api/auth/login")
             .expect("valid url");
-        assert_eq!(u, "http://nasulica.cockatoo-cat.ts.net:8091/api/substances");
+        assert_eq!(u, "http://nasulica.cockatoo-cat.ts.net:8091/api/auth/login");
         assert!(endpoint_url("ftp://bad.host", "/api/substances").is_err());
+
+        assert_eq!(
+            extract_api_error(r#"{"detail":"Daily limit reached (50/50)."}"#, 429),
+            "Daily limit reached (50/50)."
+        );
+        let sess = AuthSession {
+            token: "tok".to_owned(),
+            username: "chem".to_owned(),
+            daily_used: 48,
+            daily_limit: 50,
+        };
+        assert_eq!(sess.daily_remaining(), 2);
     }
 }
-
-pub use imp::CommunityManager;

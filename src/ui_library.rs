@@ -1,6 +1,8 @@
+use std::cmp::Ordering;
+
 use eframe::egui::{
-    self, Align2, Button, ComboBox, CornerRadius, FontId, Frame, Grid, Margin, Pos2, Rect,
-    RichText, ScrollArea, Sense, SidePanel, Stroke, StrokeKind, TextEdit, Ui, Vec2,
+    self, Align2, Button, ComboBox, CornerRadius, CursorIcon, FontId, Frame, Grid, Margin, Pos2,
+    Rect, RichText, ScrollArea, Sense, SidePanel, Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 
@@ -15,14 +17,43 @@ use crate::ui_style::{
 
 const PHASE_FILTERS: &[Phase] = &[Phase::Solid, Phase::Liquid, Phase::Gas, Phase::Aqueous];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SortCol {
+    Formula,
+    Name,
+    Category,
+    Phase,
+    Molarity,
+    MolarMass,
+    Dhf,
+    Solubility,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SortDir {
+    Asc,
+    Desc,
+}
+
+type CacheKey = (
+    String,
+    Option<SubstanceCategory>,
+    Option<Phase>,
+    bool,
+    u64,
+    Option<(SortCol, SortDir)>,
+    Lang,
+);
+
 pub struct LibraryState {
     pub search: String,
     pub category: Option<SubstanceCategory>,
     pub phase: Option<Phase>,
     pub community_only: bool,
+    pub sort: Option<(SortCol, SortDir)>,
     pub selected_idx: Option<usize>,
     cached_indices: Vec<usize>,
-    cache_key: (String, Option<SubstanceCategory>, Option<Phase>, bool, u64),
+    cache_key: CacheKey,
 }
 
 impl Default for LibraryState {
@@ -32,15 +63,24 @@ impl Default for LibraryState {
             category: None,
             phase: None,
             community_only: false,
+            sort: None,
             selected_idx: None,
             cached_indices: Vec::new(),
-            cache_key: (String::new(), None, None, false, 0),
+            cache_key: (String::new(), None, None, false, 0, None, Lang::En),
         }
     }
 }
 
 impl LibraryState {
-    fn refresh_cache(&mut self) {
+    fn toggle_sort(&mut self, col: SortCol) {
+        self.sort = match self.sort {
+            Some((c, SortDir::Asc)) if c == col => Some((col, SortDir::Desc)),
+            Some((c, SortDir::Desc)) if c == col => None,
+            _ => Some((col, SortDir::Asc)),
+        };
+    }
+
+    fn refresh_cache(&mut self, lang: Lang) {
         let ver = substances::version();
         if self.community_only && substances::community_count() == 0 {
             self.community_only = false;
@@ -49,6 +89,8 @@ impl LibraryState {
             && self.cache_key.1 == self.category
             && self.cache_key.2 == self.phase
             && self.cache_key.3 == self.community_only
+            && self.cache_key.5 == self.sort
+            && self.cache_key.6 == lang
             && self.cache_key.0 == self.search
         {
             return;
@@ -59,12 +101,18 @@ impl LibraryState {
             self.phase,
             self.community_only,
         );
+        if let Some((col, dir)) = self.sort {
+            let all = substances::all();
+            sort_indices(&mut self.cached_indices, &all, col, dir, lang);
+        }
         self.cache_key = (
             self.search.clone(),
             self.category,
             self.phase,
             self.community_only,
             ver,
+            self.sort,
+            lang,
         );
     }
 
@@ -76,7 +124,7 @@ impl LibraryState {
     }
 
     pub fn show_sidebar(&mut self, ui: &mut Ui, pal: &Palette, lang: Lang) -> Option<PickerAction> {
-        self.refresh_cache();
+        self.refresh_cache(lang);
         let all = substances::all();
         let total = all.len();
         let count = self.cached_indices.len();
@@ -321,7 +369,7 @@ impl LibraryState {
     }
 
     pub fn show_full(&mut self, ui: &mut Ui, pal: &Palette, lang: Lang) -> Option<PickerAction> {
-        self.refresh_cache();
+        self.refresh_cache(lang);
         let all = substances::all();
         let total = all.len();
         let count = self.cached_indices.len();
@@ -363,6 +411,7 @@ impl LibraryState {
             if self.category.is_some()
                 || self.phase.is_some()
                 || self.community_only
+                || self.sort.is_some()
                 || !self.search.is_empty()
             {
                 if ui.small_button(lang.pick("Reset", "Resetează")).clicked() {
@@ -370,6 +419,7 @@ impl LibraryState {
                     self.category = None;
                     self.phase = None;
                     self.community_only = false;
+                    self.sort = None;
                 }
             }
 
@@ -499,26 +549,47 @@ impl LibraryState {
                 let table_w = (avail_w - 12.0).max(520.0);
                 let cols = TableCols::compute(table_w);
 
-                // Header bar
+                // Header bar (click any data column to sort ascending / descending)
                 let header_h = 24.0;
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let (h_rect, _) = ui.allocate_exact_size(Vec2::new(table_w, header_h), Sense::hover());
-                let hp = ui.painter();
-                hp.rect_filled(h_rect, CornerRadius::same(2), pal.panel_alt);
-                hp.rect_stroke(h_rect, CornerRadius::same(2), Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
+                ui.painter().rect_filled(h_rect, CornerRadius::same(2), pal.panel_alt);
 
                 let h_font = FontId::proportional(10.5);
-                draw_col_header(hp, h_rect, cols.formula, lang.pick("Formula", "Formulă"), Align2::LEFT_CENTER, h_font.clone(), pal.muted);
-                draw_col_header(hp, h_rect, cols.name, lang.pick("Name & Aliases", "Nume și aliasuri"), Align2::LEFT_CENTER, h_font.clone(), pal.muted);
-                draw_col_header(hp, h_rect, cols.category, lang.pick("Category", "Categorie"), Align2::LEFT_CENTER, h_font.clone(), pal.muted);
-                draw_col_header(hp, h_rect, cols.phase, lang.pick("Phase", "Stare"), Align2::CENTER_CENTER, h_font.clone(), pal.muted);
-                draw_col_header(hp, h_rect, cols.molarity, "M (mol/L)", Align2::RIGHT_CENTER, h_font.clone(), pal.muted);
-                draw_col_header(hp, h_rect, cols.molar_mass, lang.pick("Molar Mass", "Masă molară"), Align2::RIGHT_CENTER, h_font.clone(), pal.muted);
-                draw_col_header(hp, h_rect, cols.dhf, "ΔHf° (kJ)", Align2::RIGHT_CENTER, h_font.clone(), pal.muted);
-                if let Some(sol) = cols.solubility {
-                    draw_col_header(hp, h_rect, sol, lang.pick("Solubility", "Solubilitate"), Align2::LEFT_CENTER, h_font.clone(), pal.muted);
+                let mut clicked_sort: Option<SortCol> = None;
+                if draw_sortable_col_header(ui, h_rect, cols.formula, SortCol::Formula, self.sort, lang.pick("Formula", "Formulă"), Align2::LEFT_CENTER, h_font.clone(), pal, lang) {
+                    clicked_sort = Some(SortCol::Formula);
                 }
-                draw_col_header(hp, h_rect, cols.actions, lang.pick("Add", "Ad."), Align2::CENTER_CENTER, h_font, pal.muted);
+                if draw_sortable_col_header(ui, h_rect, cols.name, SortCol::Name, self.sort, lang.pick("Name & Aliases", "Nume și aliasuri"), Align2::LEFT_CENTER, h_font.clone(), pal, lang) {
+                    clicked_sort = Some(SortCol::Name);
+                }
+                if draw_sortable_col_header(ui, h_rect, cols.category, SortCol::Category, self.sort, lang.pick("Category", "Categorie"), Align2::LEFT_CENTER, h_font.clone(), pal, lang) {
+                    clicked_sort = Some(SortCol::Category);
+                }
+                if draw_sortable_col_header(ui, h_rect, cols.phase, SortCol::Phase, self.sort, lang.pick("Phase", "Stare"), Align2::CENTER_CENTER, h_font.clone(), pal, lang) {
+                    clicked_sort = Some(SortCol::Phase);
+                }
+                if draw_sortable_col_header(ui, h_rect, cols.molarity, SortCol::Molarity, self.sort, "M (mol/L)", Align2::RIGHT_CENTER, h_font.clone(), pal, lang) {
+                    clicked_sort = Some(SortCol::Molarity);
+                }
+                if draw_sortable_col_header(ui, h_rect, cols.molar_mass, SortCol::MolarMass, self.sort, lang.pick("Molar Mass", "Masă molară"), Align2::RIGHT_CENTER, h_font.clone(), pal, lang) {
+                    clicked_sort = Some(SortCol::MolarMass);
+                }
+                if draw_sortable_col_header(ui, h_rect, cols.dhf, SortCol::Dhf, self.sort, "ΔHf° (kJ)", Align2::RIGHT_CENTER, h_font.clone(), pal, lang) {
+                    clicked_sort = Some(SortCol::Dhf);
+                }
+                if let Some(sol) = cols.solubility {
+                    if draw_sortable_col_header(ui, h_rect, sol, SortCol::Solubility, self.sort, lang.pick("Solubility", "Solubilitate"), Align2::LEFT_CENTER, h_font.clone(), pal, lang) {
+                        clicked_sort = Some(SortCol::Solubility);
+                    }
+                }
+                draw_col_header(ui.painter(), h_rect, cols.actions, lang.pick("Add", "Ad."), Align2::CENTER_CENTER, h_font, pal.muted);
+                ui.painter().rect_stroke(h_rect, CornerRadius::same(2), Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
+
+                if let Some(col) = clicked_sort {
+                    self.toggle_sort(col);
+                    self.refresh_cache(lang);
+                }
 
                 let row_h = 28.0_f32;
                 ScrollArea::vertical()
@@ -764,14 +835,14 @@ struct TableCols {
 
 impl TableCols {
     fn compute(total_w: f32) -> Self {
-        let show_sol = total_w >= 720.0;
+        let show_sol = total_w >= 740.0;
         let formula_w = (total_w * 0.15).clamp(96.0, 158.0);
-        let cat_w = 88.0;
-        let phase_w = 40.0;
-        let mol_w = 66.0;
-        let mass_w = 74.0;
-        let dhf_w = 72.0;
-        let sol_w = if show_sol { 104.0 } else { 0.0 };
+        let cat_w = 94.0;
+        let phase_w = 50.0;
+        let mol_w = 76.0;
+        let mass_w = 84.0;
+        let dhf_w = 78.0;
+        let sol_w = if show_sol { 108.0 } else { 0.0 };
         let act_w = 60.0;
         let fixed = formula_w + cat_w + phase_w + mol_w + mass_w + dhf_w + sol_w + act_w;
         let name_w = (total_w - fixed).max(110.0);
@@ -830,6 +901,161 @@ fn draw_col_header(
     painter
         .with_clip_rect(r.shrink(1.0))
         .text(pos, align, text, font, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_sortable_col_header(
+    ui: &mut Ui,
+    header_rect: Rect,
+    span: (f32, f32),
+    col: SortCol,
+    active_sort: Option<(SortCol, SortDir)>,
+    text: &str,
+    align: Align2,
+    font: FontId,
+    pal: &Palette,
+    lang: Lang,
+) -> bool {
+    let r = col_rect(header_rect, span);
+    let resp = ui
+        .interact(r, ui.id().with(("lib_sort_hdr", col)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let active_dir = active_sort.and_then(|(c, d)| (c == col).then_some(d));
+    let hovered = resp.hovered();
+
+    let painter = ui.painter();
+    if active_dir.is_some() {
+        let fill = blend(pal.panel_alt, pal.accent, if pal.dark { 0.22 } else { 0.14 });
+        painter.rect_filled(r.shrink(1.0), CornerRadius::same(1), fill);
+    } else if hovered {
+        let fill = blend(pal.panel_alt, pal.accent, if pal.dark { 0.12 } else { 0.08 });
+        painter.rect_filled(r.shrink(1.0), CornerRadius::same(1), fill);
+    }
+
+    let color = if active_dir.is_some() {
+        pal.accent
+    } else if hovered {
+        pal.text
+    } else {
+        pal.muted
+    };
+
+    let tri_space = if active_dir.is_some() { 11.0 } else { 0.0 };
+    let text_pos = match align {
+        Align2::LEFT_CENTER => Pos2::new(r.left() + 6.0, r.center().y),
+        Align2::RIGHT_CENTER => Pos2::new(r.right() - 6.0 - tri_space, r.center().y),
+        _ => Pos2::new(r.center().x - tri_space * 0.5, r.center().y),
+    };
+    let galley = painter.layout_no_wrap(text.to_owned(), font, color);
+    let text_rect = align.anchor_size(text_pos, galley.size());
+    painter
+        .with_clip_rect(r.shrink(1.0))
+        .galley(text_rect.min, galley, color);
+
+    if let Some(dir) = active_dir {
+        let cx = match align {
+            Align2::RIGHT_CENTER => r.right() - 9.0,
+            _ => (text_rect.right() + 6.0).min(r.right() - 6.0),
+        };
+        let cy = r.center().y;
+        let pts = match dir {
+            SortDir::Asc => vec![
+                Pos2::new(cx, cy - 2.6),
+                Pos2::new(cx + 3.2, cy + 2.4),
+                Pos2::new(cx - 3.2, cy + 2.4),
+            ],
+            SortDir::Desc => vec![
+                Pos2::new(cx - 3.2, cy - 2.4),
+                Pos2::new(cx + 3.2, cy - 2.4),
+                Pos2::new(cx, cy + 2.6),
+            ],
+        };
+        painter.add(egui::Shape::convex_polygon(pts, pal.accent, Stroke::NONE));
+    }
+
+    let hint = match active_dir {
+        Some(SortDir::Asc) => lang.pick(
+            "Sorted ascending · click for descending",
+            "Sortat crescător · click pentru descrescător",
+        ),
+        Some(SortDir::Desc) => lang.pick(
+            "Sorted descending · click to reset",
+            "Sortat descrescător · click pentru resetare",
+        ),
+        None => lang.pick(
+            "Click to sort ascending / descending",
+            "Click pentru sortare crescătoare / descrescătoare",
+        ),
+    };
+    resp.on_hover_text(hint).clicked()
+}
+
+fn cmp_str_ci(a: &str, b: &str) -> Ordering {
+    let mut ai = a.chars().flat_map(|c| c.to_lowercase());
+    let mut bi = b.chars().flat_map(|c| c.to_lowercase());
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(x), Some(y)) => {
+                let ord = x.cmp(&y);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+        }
+    }
+}
+
+fn cmp_opt_f64(a: Option<f64>, b: Option<f64>, dir: SortDir) -> Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            let ord = x.total_cmp(&y);
+            if dir == SortDir::Asc { ord } else { ord.reverse() }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn sort_indices(indices: &mut [usize], all: &[Substance], col: SortCol, dir: SortDir, lang: Lang) {
+    indices.sort_by(|&ia, &ib| {
+        let a = &all[ia];
+        let b = &all[ib];
+        let primary = match col {
+            SortCol::Formula => {
+                let ord = cmp_str_ci(&a.formula, &b.formula);
+                if dir == SortDir::Asc { ord } else { ord.reverse() }
+            }
+            SortCol::Name => {
+                let ord = cmp_str_ci(lang.substance_name(a), lang.substance_name(b));
+                if dir == SortDir::Asc { ord } else { ord.reverse() }
+            }
+            SortCol::Category => {
+                let ord = cmp_str_ci(lang.substance_cat(a.category), lang.substance_cat(b.category));
+                if dir == SortDir::Asc { ord } else { ord.reverse() }
+            }
+            SortCol::Phase => {
+                let ord = cmp_str_ci(lang.phase(a.phase), lang.phase(b.phase));
+                if dir == SortDir::Asc { ord } else { ord.reverse() }
+            }
+            SortCol::Molarity => cmp_opt_f64(a.molarity, b.molarity, dir),
+            SortCol::MolarMass => {
+                let ord = a.molar_mass.total_cmp(&b.molar_mass);
+                if dir == SortDir::Asc { ord } else { ord.reverse() }
+            }
+            SortCol::Dhf => cmp_opt_f64(a.dhf_kj_mol, b.dhf_kj_mol, dir),
+            SortCol::Solubility => {
+                let ord = cmp_str_ci(lang.solubility(a.solubility), lang.solubility(b.solubility));
+                if dir == SortDir::Asc { ord } else { ord.reverse() }
+            }
+        };
+        primary
+            .then_with(|| cmp_str_ci(&a.canonical, &b.canonical))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 fn draw_detail_panel(ui: &mut Ui, s: &Substance, pal: &Palette, lang: Lang) -> Option<PickerAction> {
@@ -1171,5 +1397,41 @@ fn make_add_product(s: &Substance) -> PickerAction {
     PickerAction::AddProduct {
         formula: s.formula.to_string(),
         phase: s.phase,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_columns_asc_desc_and_none_last() {
+        let all = substances::all();
+        let mut idx: Vec<usize> = (0..all.len()).collect();
+
+        sort_indices(&mut idx, &all, SortCol::MolarMass, SortDir::Asc, Lang::En);
+        assert!(all[idx[0]].molar_mass <= all[idx[idx.len() - 1]].molar_mass);
+        sort_indices(&mut idx, &all, SortCol::MolarMass, SortDir::Desc, Lang::En);
+        assert!(all[idx[0]].molar_mass >= all[idx[idx.len() - 1]].molar_mass);
+
+        // Missing optional molarity values must stay at the end in both directions.
+        for dir in [SortDir::Asc, SortDir::Desc] {
+            sort_indices(&mut idx, &all, SortCol::Molarity, dir, Lang::En);
+            let mut seen_none = false;
+            for &i in &idx {
+                if all[i].molarity.is_none() {
+                    seen_none = true;
+                } else {
+                    assert!(!seen_none, "Some(molarity) appeared after None in {dir:?}");
+                }
+            }
+        }
+
+        // Category and Formula ascending vs descending invert primary order.
+        sort_indices(&mut idx, &all, SortCol::Formula, SortDir::Asc, Lang::En);
+        let first_f_asc = all[idx[0]].formula.to_string();
+        sort_indices(&mut idx, &all, SortCol::Formula, SortDir::Desc, Lang::En);
+        let first_f_desc = all[idx[0]].formula.to_string();
+        assert_ne!(first_f_asc, first_f_desc);
     }
 }

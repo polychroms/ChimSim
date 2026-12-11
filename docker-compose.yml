@@ -26,6 +26,8 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql://chimsim:${CHIMSIM_PG_PASSWORD:-chimsim_pg_local}@db:5432/chimsim
+      CHIMSIM_DAILY_LIMIT: "${CHIMSIM_DAILY_LIMIT:-50}"
+      CHIMSIM_REG_IP_LIMIT: "${CHIMSIM_REG_IP_LIMIT:-5}"
     networks:
       - chimsim_net
 

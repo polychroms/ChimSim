@@ -77,8 +77,26 @@ location = /api/substances {
     proxy_http_version 1.1;
     proxy_set_header Host \$proxy_host;
     proxy_set_header Connection "";
+    proxy_set_header Authorization \$http_authorization;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
     proxy_read_timeout 60s;
     proxy_send_timeout 30s;
+    add_header Cache-Control "no-store" always;
+}
+
+location ^~ /api/auth/ {
+    client_max_body_size 16k;
+    limit_except GET POST { deny all; }
+    proxy_pass ${DB_UPSTREAM}/api/auth/;
+    proxy_http_version 1.1;
+    proxy_set_header Host \$proxy_host;
+    proxy_set_header Connection "";
+    proxy_set_header Authorization \$http_authorization;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    proxy_read_timeout 30s;
+    proxy_send_timeout 15s;
     add_header Cache-Control "no-store" always;
 }
 EOF
@@ -88,10 +106,16 @@ else
 location = /api/substances/status {
     default_type application/json;
     add_header Cache-Control "no-store" always;
-    return 200 '{"enabled":false,"total":0,"seed_count":0,"user_count":0}';
+    return 200 '{"enabled":false,"auth_required":true,"daily_limit":50,"total":0,"seed_count":0,"user_count":0}';
 }
 
 location = /api/substances {
+    default_type application/json;
+    add_header Cache-Control "no-store" always;
+    return 503 '{"error":"DB_API_UPSTREAM is not configured on this server."}';
+}
+
+location ^~ /api/auth/ {
     default_type application/json;
     add_header Cache-Control "no-store" always;
     return 503 '{"error":"DB_API_UPSTREAM is not configured on this server."}';

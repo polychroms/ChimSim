@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 import re
+import secrets
 import time
 from contextlib import asynccontextmanager
 from typing import Any
 
 import psycopg
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from psycopg.rows import dict_row
@@ -22,6 +24,11 @@ DATABASE_URL = os.environ.get(
     "DATABASE_URL",
     "postgresql://chimsim:chimsim_pg_local@db:5432/chimsim",
 )
+DAILY_USER_LIMIT = max(1, int(os.environ.get("CHIMSIM_DAILY_LIMIT", "50")))
+DAILY_REG_PER_IP = max(1, int(os.environ.get("CHIMSIM_REG_IP_LIMIT", "5")))
+SESSION_TTL_DAYS = max(1, int(os.environ.get("CHIMSIM_SESSION_DAYS", "30")))
+
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 
 ALLOWED_CATEGORIES = {
     "Allotrope", "Acid", "Base", "Oxide", "Salt", "Hydrate",
@@ -38,6 +45,24 @@ ALLOWED_SOL = {
 }
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS users (
+    id             SERIAL PRIMARY KEY,
+    username       TEXT NOT NULL,
+    username_lower TEXT UNIQUE NOT NULL,
+    password_hash  TEXT NOT NULL,
+    created_ip     TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_users_created_ip ON users (created_ip, created_at);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
+
 CREATE TABLE IF NOT EXISTS substances (
     id            TEXT PRIMARY KEY,
     name          TEXT NOT NULL,
@@ -59,21 +84,24 @@ CREATE TABLE IF NOT EXISTS substances (
     notes         TEXT NOT NULL DEFAULT '',
     author        TEXT NOT NULL DEFAULT 'seed',
     is_user       BOOLEAN NOT NULL DEFAULT FALSE,
+    created_by    INTEGER REFERENCES users(id) ON DELETE SET NULL,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE substances ADD COLUMN IF NOT EXISTS created_by INTEGER REFERENCES users(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_substances_order ON substances (is_user DESC, created_at DESC, id);
 CREATE INDEX IF NOT EXISTS idx_substances_canon ON substances (canonical);
+CREATE INDEX IF NOT EXISTS idx_substances_user_day ON substances (created_by, created_at) WHERE is_user = TRUE;
 """
 
 INSERT_SQL = """
 INSERT INTO substances (
     id, name, aliases, formula, canonical, category, phase,
     molarity, density, dhf_kj_mol, s_j_mol_k, acid_base, acid_base_val,
-    solubility, melting_c, boiling_c, hazards, notes, author, is_user
+    solubility, melting_c, boiling_c, hazards, notes, author, is_user, created_by
 ) VALUES (
     %(id)s, %(name)s, %(aliases)s, %(formula)s, %(canonical)s, %(category)s, %(phase)s,
     %(molarity)s, %(density)s, %(dhf_kj_mol)s, %(s_j_mol_k)s, %(acid_base)s, %(acid_base_val)s,
-    %(solubility)s, %(melting_c)s, %(boiling_c)s, %(hazards)s, %(notes)s, %(author)s, %(is_user)s
+    %(solubility)s, %(melting_c)s, %(boiling_c)s, %(hazards)s, %(notes)s, %(author)s, %(is_user)s, %(created_by)s
 )
 ON CONFLICT (id) DO NOTHING
 """
@@ -93,6 +121,8 @@ def _init_and_seed() -> None:
                 seed_count = int(cnt["c"]) if cnt else 0
                 if seed_count < 10000:
                     rows = generate_rows()
+                    for r in rows:
+                        r.setdefault("created_by", None)
                     with conn.cursor() as cur:
                         cur.executemany(INSERT_SQL, rows)
                 conn.commit()
@@ -119,6 +149,11 @@ app.add_middleware(
 )
 
 
+class AuthCredentials(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    password: str = Field(min_length=6, max_length=128)
+
+
 class CreateSubstanceRequest(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     formula: str = Field(min_length=1, max_length=80)
@@ -136,7 +171,87 @@ class CreateSubstanceRequest(BaseModel):
     boiling_c: float | None = None
     hazards: str = Field(default="", max_length=160)
     notes: str = Field(default="", max_length=400)
-    author: str = Field(default="community", max_length=60)
+    author: str = Field(default="", max_length=60)
+
+
+def _hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${dk.hex()}"
+
+
+def _verify_password(password: str, stored: str) -> bool:
+    try:
+        scheme, salt_hex, dk_hex = stored.split("$", 2)
+        if scheme != "scrypt":
+            return False
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(dk_hex)
+    except ValueError:
+        return False
+    actual = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return hmac.compare_digest(actual, expected)
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if xff:
+        return xff.split(",")[0].strip()[:64]
+    xri = request.headers.get("x-real-ip", "").strip()
+    if xri:
+        return xri[:64]
+    return (request.client.host if request.client else "")[:64]
+
+
+def _extract_bearer(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    parts = authorization.strip().split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+        return parts[1].strip()
+    return None
+
+
+def _daily_used(conn: psycopg.Connection[Any], user_id: int) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) AS c FROM substances "
+        "WHERE is_user = TRUE AND created_by = %s AND created_at >= NOW() - INTERVAL '24 hours'",
+        (user_id,),
+    ).fetchone()
+    return int(row["c"]) if row else 0
+
+
+def _create_session(conn: psycopg.Connection[Any], user_id: int) -> str:
+    token = secrets.token_urlsafe(32)
+    conn.execute("DELETE FROM sessions WHERE expires_at <= NOW()")
+    conn.execute(
+        "INSERT INTO sessions (token_hash, user_id, expires_at) "
+        "VALUES (%s, %s, NOW() + make_interval(days => %s))",
+        (_hash_token(token), user_id, SESSION_TTL_DAYS),
+    )
+    return token
+
+
+def _require_user(conn: psycopg.Connection[Any], authorization: str | None) -> dict[str, Any]:
+    token = _extract_bearer(authorization)
+    if not token:
+        raise HTTPException(status_code=401, detail="Sign in required to add custom substances.")
+    row = conn.execute(
+        """
+        SELECT u.id, u.username
+        FROM sessions s
+        JOIN users u ON u.id = s.user_id
+        WHERE s.token_hash = %s AND s.expires_at > NOW()
+        """,
+        (_hash_token(token),),
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=401, detail="Session expired or invalid. Please sign in again.")
+    return row
 
 
 def _validate_formula(raw: str) -> str:
@@ -180,14 +295,124 @@ def _stats(conn: psycopg.Connection[Any]) -> tuple[int, int, int]:
 def health() -> dict[str, Any]:
     with _connect() as conn:
         total, seed_count, user_count = _stats(conn)
-    return {"ok": True, "total": total, "seed_count": seed_count, "user_count": user_count}
+    return {
+        "ok": True,
+        "total": total,
+        "seed_count": seed_count,
+        "user_count": user_count,
+        "daily_limit": DAILY_USER_LIMIT,
+    }
 
 
 @app.get("/api/substances/status")
 def status() -> dict[str, Any]:
     with _connect() as conn:
         total, seed_count, user_count = _stats(conn)
-    return {"enabled": True, "total": total, "seed_count": seed_count, "user_count": user_count}
+    return {
+        "enabled": True,
+        "auth_required": True,
+        "daily_limit": DAILY_USER_LIMIT,
+        "total": total,
+        "seed_count": seed_count,
+        "user_count": user_count,
+    }
+
+
+@app.post("/api/auth/register", status_code=201)
+def register(creds: AuthCredentials, request: Request) -> dict[str, Any]:
+    username = creds.username.strip()
+    if not USERNAME_RE.match(username):
+        raise HTTPException(
+            status_code=400,
+            detail="Username must be 3-32 characters (letters, digits, _, ., -).",
+        )
+    if len(creds.password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+
+    ip = _client_ip(request)
+    pw_hash = _hash_password(creds.password)
+    uname_lower = username.lower()
+
+    with _connect() as conn:
+        if ip:
+            ip_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM users WHERE created_ip = %s AND created_at >= NOW() - INTERVAL '24 hours'",
+                (ip,),
+            ).fetchone()
+            if ip_row and int(ip_row["c"]) >= DAILY_REG_PER_IP:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many accounts created from this IP in the last 24h.",
+                )
+        existing = conn.execute(
+            "SELECT id FROM users WHERE username_lower = %s",
+            (uname_lower,),
+        ).fetchone()
+        if existing:
+            raise HTTPException(status_code=409, detail="Username is already taken.")
+
+        user = conn.execute(
+            "INSERT INTO users (username, username_lower, password_hash, created_ip) "
+            "VALUES (%s, %s, %s, %s) RETURNING id, username",
+            (username, uname_lower, pw_hash, ip),
+        ).fetchone()
+        assert user is not None
+        token = _create_session(conn, int(user["id"]))
+        conn.commit()
+
+    return {
+        "token": token,
+        "username": user["username"],
+        "daily_used": 0,
+        "daily_limit": DAILY_USER_LIMIT,
+        "daily_remaining": DAILY_USER_LIMIT,
+    }
+
+
+@app.post("/api/auth/login")
+def login(creds: AuthCredentials) -> dict[str, Any]:
+    uname_lower = creds.username.strip().lower()
+    with _connect() as conn:
+        user = conn.execute(
+            "SELECT id, username, password_hash FROM users WHERE username_lower = %s",
+            (uname_lower,),
+        ).fetchone()
+        if not user or not _verify_password(creds.password, user["password_hash"]):
+            raise HTTPException(status_code=401, detail="Invalid username or password.")
+        token = _create_session(conn, int(user["id"]))
+        used = _daily_used(conn, int(user["id"]))
+        conn.commit()
+
+    return {
+        "token": token,
+        "username": user["username"],
+        "daily_used": used,
+        "daily_limit": DAILY_USER_LIMIT,
+        "daily_remaining": max(0, DAILY_USER_LIMIT - used),
+    }
+
+
+@app.get("/api/auth/me")
+def auth_me(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    with _connect() as conn:
+        user = _require_user(conn, authorization)
+        used = _daily_used(conn, int(user["id"]))
+    return {
+        "username": user["username"],
+        "daily_used": used,
+        "daily_limit": DAILY_USER_LIMIT,
+        "daily_remaining": max(0, DAILY_USER_LIMIT - used),
+    }
+
+
+@app.post("/api/auth/logout")
+def logout(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    token = _extract_bearer(authorization)
+    if token:
+        with _connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash = %s", (_hash_token(token),))
+            conn.commit()
+    return {"ok": True}
 
 
 @app.get("/api/substances")
@@ -221,7 +446,10 @@ def list_substances(
 
 
 @app.post("/api/substances", status_code=201)
-def create_substance(req: CreateSubstanceRequest) -> dict[str, Any]:
+def create_substance(
+    req: CreateSubstanceRequest,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
     name = req.name.strip()
     if len(name) < 2:
         raise HTTPException(status_code=400, detail="Name must be at least 2 characters.")
@@ -247,30 +475,54 @@ def create_substance(req: CreateSubstanceRequest) -> dict[str, Any]:
     nonce = hashlib.sha1(f"{name}|{formula}|{time.time_ns()}".encode("utf-8")).hexdigest()[:10]
     rid = f"usr_{slug}_{nonce}"
 
-    record = {
-        "id": rid,
-        "name": name,
-        "aliases": req.aliases.strip(),
-        "formula": formula,
-        "canonical": formula,
-        "category": req.category,
-        "phase": req.phase,
-        "molarity": molarity,
-        "density": density,
-        "dhf_kj_mol": dhf,
-        "s_j_mol_k": s_val,
-        "acid_base": req.acid_base,
-        "acid_base_val": ab_val,
-        "solubility": req.solubility,
-        "melting_c": mp,
-        "boiling_c": bp,
-        "hazards": req.hazards.strip(),
-        "notes": req.notes.strip(),
-        "author": req.author.strip() or "community",
-        "is_user": True,
-    }
-
     with _connect() as conn:
+        user = _require_user(conn, authorization)
+        user_id = int(user["id"])
+        username = str(user["username"])
+        # Serialize per-user writes so concurrent requests cannot race past DAILY_USER_LIMIT.
+        conn.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,))
+        used = _daily_used(conn, user_id)
+        if used >= DAILY_USER_LIMIT:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Daily limit reached ({used}/{DAILY_USER_LIMIT} custom substances in the last 24h).",
+            )
+
+        extra_author = req.author.strip()
+        if not extra_author or extra_author.lower() == username.lower():
+            author = username
+        else:
+            author = f"{username} ({extra_author[:32]})"
+
+        record = {
+            "id": rid,
+            "name": name,
+            "aliases": req.aliases.strip(),
+            "formula": formula,
+            "canonical": formula,
+            "category": req.category,
+            "phase": req.phase,
+            "molarity": molarity,
+            "density": density,
+            "dhf_kj_mol": dhf,
+            "s_j_mol_k": s_val,
+            "acid_base": req.acid_base,
+            "acid_base_val": ab_val,
+            "solubility": req.solubility,
+            "melting_c": mp,
+            "boiling_c": bp,
+            "hazards": req.hazards.strip(),
+            "notes": req.notes.strip(),
+            "author": author,
+            "is_user": True,
+            "created_by": user_id,
+        }
         conn.execute(INSERT_SQL, record)
         conn.commit()
-    return record
+
+    new_used = used + 1
+    out = {k: v for k, v in record.items() if k != "created_by"}
+    out["daily_used"] = new_used
+    out["daily_limit"] = DAILY_USER_LIMIT
+    out["daily_remaining"] = max(0, DAILY_USER_LIMIT - new_used)
+    return out

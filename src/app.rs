@@ -229,7 +229,10 @@ pub struct ChimSimApp {
     show_community_win: bool,
     show_creator_win: bool,
     pending_community_sync: bool,
+    pending_auth_refresh: bool,
     server_url_buf: String,
+    auth_user_buf: String,
+    auth_pass_buf: String,
     draft: SubstanceDraft,
 
     now_secs: f64,
@@ -346,7 +349,10 @@ impl ChimSimApp {
             show_community_win: false,
             show_creator_win: false,
             pending_community_sync: false,
+            pending_auth_refresh: false,
             server_url_buf,
+            auth_user_buf: String::new(),
+            auth_pass_buf: String::new(),
             draft: SubstanceDraft::default(),
 
             now_secs: 0.0,
@@ -752,12 +758,156 @@ impl ChimSimApp {
                 {
                     self.pending_community_sync = true;
                 }
+                self.pending_auth_refresh = true;
                 self.show_community_win = true;
             }
             PickerAction::OpenCreator => {
+                self.pending_auth_refresh = true;
                 self.show_creator_win = true;
             }
         }
+    }
+
+    fn draw_auth_strip(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
+        let lang = self.lang;
+        let busy = self.community.is_busy();
+        let auth = self.community.auth().cloned();
+
+        egui::Frame {
+            fill: pal.panel_alt,
+            stroke: Stroke::new(1.0_f32, pal.border),
+            corner_radius: CornerRadius::same(4),
+            inner_margin: Margin::same(8),
+            ..Default::default()
+        }
+        .show(ui, |ui| {
+            if let Some(sess) = auth {
+                let rem = sess.daily_remaining();
+                let quota_col = if rem == 0 {
+                    pal.danger
+                } else if rem <= 10 {
+                    pal.warn
+                } else {
+                    pal.muted
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} @{}",
+                            lang.pick("Signed in:", "Conectat:"),
+                            sess.username
+                        ))
+                        .strong()
+                        .size(11.3)
+                        .color(pal.ok),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}/{} ({} {})",
+                            lang.pick("24h quota", "Limită 24h"),
+                            sess.daily_used,
+                            sess.daily_limit,
+                            rem,
+                            lang.pick("left", "rămase"),
+                        ))
+                        .size(11.1)
+                        .family(FontFamily::Monospace)
+                        .color(quota_col),
+                    );
+                    if ui
+                        .add_enabled(
+                            !busy,
+                            flat_button(
+                                lang.pick("Sign Out", "Deconectare"),
+                                pal.muted,
+                                pal.panel,
+                                pal.border,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.community.logout(ctx);
+                    }
+                });
+            } else {
+                ui.label(
+                    RichText::new(lang.pick(
+                        "Sign in or create an account to add custom substances (limit: 50 / 24h per account).",
+                        "Conectează-te sau creează un cont pentru a adăuga substanțe (limită: 50 / 24h per cont).",
+                    ))
+                    .size(11.1)
+                    .color(pal.warn),
+                );
+                ui.add_space(4.0);
+                let mut submit_login = false;
+                let mut submit_register = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.auth_user_buf)
+                            .hint_text(lang.pick("Username (3-32)", "Utilizator (3-32)"))
+                            .desired_width(138.0),
+                    );
+                    let pw_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.auth_pass_buf)
+                            .password(true)
+                            .hint_text(lang.pick("Password (6+)", "Parolă (6+)"))
+                            .desired_width(132.0),
+                    );
+                    let creds_ok = self.auth_user_buf.trim().len() >= 3
+                        && self.auth_pass_buf.len() >= 6;
+                    if pw_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && creds_ok
+                        && !busy
+                    {
+                        submit_login = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !busy && creds_ok,
+                            flat_button(
+                                lang.pick("Sign In", "Conectare"),
+                                pal.text,
+                                pal.accent_soft,
+                                pal.accent,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        submit_login = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !busy && creds_ok,
+                            flat_button(
+                                lang.pick("Create Account", "Cont nou"),
+                                pal.ok,
+                                pal.panel,
+                                pal.ok,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        submit_register = true;
+                    }
+                });
+                if submit_login {
+                    self.community.login(
+                        self.auth_user_buf.trim().to_owned(),
+                        self.auth_pass_buf.clone(),
+                        ctx,
+                    );
+                } else if submit_register {
+                    self.community.register(
+                        self.auth_user_buf.trim().to_owned(),
+                        self.auth_pass_buf.clone(),
+                        ctx,
+                    );
+                }
+            }
+        });
     }
 
     fn draw_community_window(&mut self, ctx: &egui::Context, pal: &Palette) {
@@ -845,6 +995,14 @@ impl ChimSimApp {
                         .to_owned(),
                         pal.accent,
                     ),
+                    crate::community::CommunityStatus::Authenticating => (
+                        lang.pick(
+                            "Status: Signing in...",
+                            "Stare: Se autentifică...",
+                        )
+                        .to_owned(),
+                        pal.accent,
+                    ),
                     crate::community::CommunityStatus::Publishing => (
                         lang.pick(
                             "Status: Saving custom substance to PostgreSQL...",
@@ -858,6 +1016,9 @@ impl ChimSimApp {
                 ui.add_space(3.0);
                 ui.label(RichText::new(status_line.0).size(11.2).color(status_line.1));
             });
+
+            ui.add_space(6.0);
+            self.draw_auth_strip(ui, ctx, pal);
 
             if !cfg!(target_arch = "wasm32") {
                 ui.add_space(6.0);
@@ -964,6 +1125,9 @@ impl ChimSimApp {
         .resizable(true)
         .default_width(520.0)
         .show(ctx, |ui| {
+            self.draw_auth_strip(ui, ctx, pal);
+            ui.add_space(6.0);
+
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 ui.label(
@@ -1259,8 +1423,37 @@ impl ChimSimApp {
             let parsed_ok = !self.draft.formula.trim().is_empty()
                 && engine::parse_formula(self.draft.formula.trim()).is_ok();
             let validation = self.draft.build_payload(parsed_ok);
+            let auth_opt = self.community.auth().cloned();
+            let quota_full = auth_opt
+                .as_ref()
+                .is_some_and(|a| a.daily_used >= a.daily_limit);
 
-            if let Err(err) = &validation {
+            if auth_opt.is_none() {
+                ui.label(
+                    RichText::new(lang.pick(
+                        "Sign in above before saving to PostgreSQL.",
+                        "Conectează-te mai sus înainte de a salva în PostgreSQL.",
+                    ))
+                    .size(11.0)
+                    .color(pal.warn),
+                );
+            } else if quota_full {
+                if let Some(a) = &auth_opt {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ({}/{}).",
+                            lang.pick(
+                                "24h limit reached for this account",
+                                "Limita pe 24h a fost atinsă pentru acest cont",
+                            ),
+                            a.daily_used,
+                            a.daily_limit
+                        ))
+                        .size(11.0)
+                        .color(pal.danger),
+                    );
+                }
+            } else if let Err(err) = &validation {
                 ui.label(RichText::new(lang.pick(err.0, err.1)).size(11.0).color(pal.warn));
             }
             if let crate::community::CommunityStatus::Error(err) = self.community.status() {
@@ -1280,7 +1473,7 @@ impl ChimSimApp {
                 };
                 if ui
                     .add_enabled(
-                        !busy && validation.is_ok(),
+                        !busy && auth_opt.is_some() && !quota_full && validation.is_ok(),
                         flat_button(save_label, pal.text, pal.accent_soft, pal.accent),
                     )
                     .clicked()
@@ -1714,6 +1907,10 @@ impl ChimSimApp {
                                 "Downloading +10,000 solutions...",
                                 "Se descarcă +10.000 soluții...",
                             ),
+                            crate::community::CommunityStatus::Authenticating => lang.pick(
+                                "Signing in...",
+                                "Se autentifică...",
+                            ),
                             crate::community::CommunityStatus::Publishing => lang.pick(
                                 "Saving to PostgreSQL...",
                                 "Se salvează în PostgreSQL...",
@@ -1826,9 +2023,15 @@ impl ChimSimApp {
                 }
                 if toggle_community {
                     self.show_community_win = !self.show_community_win;
+                    if self.show_community_win {
+                        self.community.refresh_auth(ctx);
+                    }
                 }
                 if toggle_creator {
                     self.show_creator_win = !self.show_creator_win;
+                    if self.show_creator_win {
+                        self.community.refresh_auth(ctx);
+                    }
                 }
             });
 
@@ -4432,6 +4635,10 @@ impl eframe::App for ChimSimApp {
             self.pending_community_sync = false;
             self.community.sync_catalog(ctx);
         }
+        if self.pending_auth_refresh {
+            self.pending_auth_refresh = false;
+            self.community.refresh_auth(ctx);
+        }
         for notice in self.community.poll() {
             match notice {
                 crate::community::CommunityNotice::Synced { loaded } => {
@@ -4441,6 +4648,17 @@ impl eframe::App for ChimSimApp {
                         Lang::Ro => format!("Încărcate {loaded} soluții și substanțe din PostgreSQL"),
                     };
                     self.set_toast(msg);
+                }
+                crate::community::CommunityNotice::SignedIn { username } => {
+                    self.auth_pass_buf.clear();
+                    let msg = match self.lang {
+                        Lang::En => format!("Signed in as @{username}"),
+                        Lang::Ro => format!("Conectat ca @{username}"),
+                    };
+                    self.set_toast(msg);
+                }
+                crate::community::CommunityNotice::SignedOut => {
+                    self.set_toast(self.lang.pick("Signed out", "Deconectat"));
                 }
                 crate::community::CommunityNotice::Created { id, name } => {
                     self.show_creator_win = false;

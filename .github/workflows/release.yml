@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.3.3)'
+        description: 'Release tag (e.g. v0.4.0)'
         required: true
-        default: 'v0.3.3'
+        default: 'v0.4.0'
         type: string
 
 permissions:
@@ -908,7 +908,8 @@ jobs:
           - 2D stoichiometry bar chart and reaction energy profile
           - Interactive 118-element Periodic Table with 9 heatmap modes and dockable compact picker
           - 1,220 built-in substances and stock solutions, plus 330 uniquely balanced curated reactions
-          - **PostgreSQL Community Library**: bottom-bar button on desktop downloads **+11,000 extra solutions, buffers, hydrates & salts** on demand (auto-loaded in the Web edition), and lets users create and publish custom solutions/substances directly to PostgreSQL
+          - **Sortable Library Columns**: click any Library column header (\`Formula\`, \`Name & Aliases\`, \`Category\`, \`Phase\`, \`M (mol/L)\`, \`Molar Mass\`, \`ΔHf°\`, \`Solubility\`) to toggle ascending / descending organization
+          - **PostgreSQL Community Library & Accounts**: bottom-bar button on desktop downloads **+11,000 extra solutions, buffers, hydrates & salts** on demand (auto-loaded on Web); creating custom substances requires account sign-in and enforces a **50 / 24h per-account limit**
           - 4 utility tools: Molar Mass & composition bar, Solution Prep, \`C1·V1 = C2·V2\` Dilution, and Empirical/Molecular Formula
           - Full English / Romanian (\`EN\` / \`RO\`) toggle and Dark / Light themes
 
