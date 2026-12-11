@@ -24,6 +24,7 @@ use crate::ui_style::{
     badge, draw_logo_mark, draw_mass_bar, formula_job, install_fonts, Palette, PickerAction,
 };
 
+const AI_COMPILED: bool = cfg!(any(target_arch = "wasm32", feature = "ai"));
 const R_ATM: f64 = 0.082_057_366;
 const TOAST_TTL_SECS: f64 = 3.5;
 
@@ -1144,7 +1145,8 @@ impl ChimSimApp {
 
                 // 3. Balanced Equation Card (or error banner) + optional local 0.5B AI explanation (EN only)
                 self.draw_equation_card(ui, ctx, pal);
-                if self.lang == Lang::En
+                if AI_COMPILED
+                    && self.lang == Lang::En
                     && (self.show_ai_panel || self.llm.is_busy() || !self.llm.output().is_empty())
                 {
                     self.draw_ai_card(ui, ctx, pal);
@@ -1545,33 +1547,35 @@ impl ChimSimApp {
                         self.set_toast(lang.pick("Copied balanced equation", "Ecuație copiată"));
                     }
 
-                    let ai_enabled = lang == Lang::En;
-                    let ai_label = if self.show_ai_panel {
-                        "AI 0.5B"
-                    } else {
-                        lang.pick("AI Explain", "Explică AI")
-                    };
-                    let ai_btn = if ai_enabled {
-                        flat_button(ai_label, pal.accent, pal.accent_soft, pal.accent)
-                    } else {
-                        flat_button(ai_label, pal.muted, pal.panel_alt, pal.border)
-                    };
-                    let ai_resp = ui
-                        .add_enabled(ai_enabled, ai_btn)
-                        .on_hover_text("Generate a reaction description with local Qwen2.5-0.5B model")
-                        .on_disabled_hover_text(
-                            "Descrierea AI (0.5B) este dezactivată în română — comută la EN.",
-                        );
-                    if ai_resp.clicked() {
-                        if self.show_ai_panel && !self.llm.is_busy() && self.llm.output().is_empty() {
-                            self.show_ai_panel = false;
+                    if AI_COMPILED {
+                        let ai_enabled = lang == Lang::En;
+                        let ai_label = if self.show_ai_panel {
+                            "AI 0.5B"
                         } else {
-                            self.show_ai_panel = true;
-                            if (cfg!(target_arch = "wasm32") || self.llm.is_model_available())
-                                && !self.llm.is_busy()
-                                && self.llm.output().is_empty()
-                            {
-                                trigger_ai = true;
+                            lang.pick("AI Explain", "Explică AI")
+                        };
+                        let ai_btn = if ai_enabled {
+                            flat_button(ai_label, pal.accent, pal.accent_soft, pal.accent)
+                        } else {
+                            flat_button(ai_label, pal.muted, pal.panel_alt, pal.border)
+                        };
+                        let ai_resp = ui
+                            .add_enabled(ai_enabled, ai_btn)
+                            .on_hover_text("Generate a reaction description with local Qwen2.5-0.5B model")
+                            .on_disabled_hover_text(
+                                "Descrierea AI (0.5B) este dezactivată în română — comută la EN.",
+                            );
+                        if ai_resp.clicked() {
+                            if self.show_ai_panel && !self.llm.is_busy() && self.llm.output().is_empty() {
+                                self.show_ai_panel = false;
+                            } else {
+                                self.show_ai_panel = true;
+                                if (cfg!(target_arch = "wasm32") || self.llm.is_model_available())
+                                    && !self.llm.is_busy()
+                                    && self.llm.output().is_empty()
+                                {
+                                    trigger_ai = true;
+                                }
                             }
                         }
                     }
@@ -1634,7 +1638,7 @@ impl ChimSimApp {
     }
 
     fn trigger_ai_explain(&mut self, ctx: &egui::Context) {
-        if self.lang != Lang::En {
+        if !AI_COMPILED || self.lang != Lang::En {
             return;
         }
         let Some(eq) = &self.balanced else {
@@ -1917,8 +1921,8 @@ impl ChimSimApp {
                     )
                 } else {
                     lang.pick(
-                        "Optional on-device 0.5B model (Apache-2.0, runs locally on CPU). Downloaded once from Hugging Face and cached — or set a local .gguf under Model.",
-                        "Model local opțional de 0.5B (Apache-2.0, rulează pe CPU). Se descarcă o singură dată de pe Hugging Face — sau alege un fișier .gguf local din Model.",
+                        "Optional on-device 0.5B model (Apache-2.0, runs on GPU/accelerator via Vulkan or Metal with CPU fallback). Downloaded once from Hugging Face and cached — or set a local .gguf under Model.",
+                        "Model local opțional de 0.5B (Apache-2.0, rulează pe GPU/accelerator via Vulkan sau Metal, cu rezervă pe CPU). Se descarcă o singură dată de pe Hugging Face — sau alege un fișier .gguf local din Model.",
                     )
                 };
                 ui.label(RichText::new(prompt_hint).size(11.1).color(pal.muted));

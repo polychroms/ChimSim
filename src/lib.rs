@@ -2,7 +2,10 @@ pub mod app;
 pub mod elements;
 pub mod engine;
 pub mod i18n;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "ai"))]
+pub mod llm;
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "ai")))]
+#[path = "llm_stub.rs"]
 pub mod llm;
 #[cfg(target_arch = "wasm32")]
 #[path = "llm_wasm.rs"]

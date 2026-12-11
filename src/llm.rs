@@ -1,23 +1,26 @@
 //! Optional local in-process LLM backend powered by Qwen2.5-0.5B-Instruct (Q4_K_M GGUF)
-//! running purely on CPU via `candle-core`, `candle-transformers`, `tokenizers`, and `ureq`.
+//! via `llama.cpp` (`llama-cpp-2`): prefers dedicated NPU/accelerator devices exposed by `ggml`,
+//! then discrete GPU, then integrated GPU (Vulkan on Linux/Windows, Metal on macOS), with
+//! automatic CPU fallback.
 
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use candle_core::quantized::gguf_file;
-use candle_core::{DType, Device, Tensor};
-use candle_transformers::generation::LogitsProcessor;
-use candle_transformers::models::quantized_qwen2::ModelWeights;
-use candle_transformers::utils::apply_repeat_penalty;
-use tokenizers::Tokenizer;
+use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::llama_backend::LlamaBackend;
+use llama_cpp_2::llama_batch::LlamaBatch;
+use llama_cpp_2::model::params::LlamaModelParams;
+use llama_cpp_2::model::LlamaModel;
+use llama_cpp_2::sampling::LlamaSampler;
+use llama_cpp_2::{list_llama_ggml_backend_devices, LlamaBackendDevice, LlamaBackendDeviceType};
 
 use crate::i18n::Lang;
 
@@ -25,11 +28,9 @@ pub const MODEL_LABEL: &str = "Qwen2.5-0.5B-Instruct (Q4_K_M, ~469 MB)";
 pub const MODEL_FILENAME: &str = "qwen2.5-0.5b-instruct-q4_k_m.gguf";
 pub const TOKENIZER_FILENAME: &str = "qwen2.5-0.5b-tokenizer.json";
 pub const MODEL_URL: &str = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf";
-pub const TOKENIZER_URL: &str =
-    "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json";
 pub const MODEL_APPROX_BYTES: u64 = 491_400_032;
 
-const TOKENIZER_APPROX_BYTES: u64 = 7_030_000;
+const DEFAULT_DISPLAY_MODEL: &str = "Qwen2.5-0.5B-Instruct (Q4_K_M)";
 const MIN_VALID_FILE_BYTES: u64 = 1024;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const PROGRESS_EMIT_STEP_BYTES: u64 = 256 * 1024;
@@ -37,12 +38,27 @@ const HTTP_TIMEOUT_SECS: u64 = 30;
 const MAX_REDIRECTS: u32 = 10;
 
 const MAX_TOKENS: usize = 220;
-const TEMPERATURE: f64 = 0.25;
-const TOP_P: f64 = 0.85;
+const MAX_CTX_TOKENS: usize = 2048;
+const BATCH_TOKENS: usize = 512;
+const ALL_GPU_LAYERS: u32 = 999;
+const TEMPERATURE: f32 = 0.25;
+const TOP_P: f32 = 0.85;
 const REPEAT_PENALTY: f32 = 1.12;
-const REPEAT_LAST_N: usize = 64;
-const QWEN_IM_END_TOKEN: u32 = 151_645;
-const QWEN_ENDOFTEXT_TOKEN: u32 = 151_643;
+const REPEAT_LAST_N: i32 = 64;
+
+static BACKEND: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
+
+fn llama_backend() -> Result<&'static LlamaBackend, String> {
+    BACKEND
+        .get_or_init(|| {
+            let mut backend = LlamaBackend::init()
+                .map_err(|err| format!("Failed to initialize llama.cpp backend: {err}"))?;
+            backend.void_logs();
+            Ok(backend)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 #[derive(Debug, Clone)]
 pub struct ReactionPromptInput {
@@ -107,7 +123,7 @@ enum WorkerEvent {
         job_id: u64,
         loaded: bool,
         gguf_path: PathBuf,
-        tokenizer_path: PathBuf,
+        device_label: String,
     },
     Unloaded {
         min_job_id: u64,
@@ -127,11 +143,9 @@ enum WorkerEvent {
 }
 
 struct LoadedModel {
-    model: ModelWeights,
-    tokenizer: Tokenizer,
+    model: LlamaModel,
     gguf_path: PathBuf,
-    tokenizer_path: PathBuf,
-    eos_tokens: HashSet<u32>,
+    device_label: String,
 }
 
 struct RemoveOnDrop {
@@ -164,10 +178,11 @@ enum TaskOutcome {
 pub struct LlmManager {
     cache_dir: PathBuf,
     custom_gguf: String,
+    model_label: String,
     phase: LlmPhase,
     output: String,
     loaded: bool,
-    loaded_paths: Option<(PathBuf, PathBuf)>,
+    loaded_path: Option<PathBuf>,
     active_job: u64,
     cancel: Arc<AtomicBool>,
     tx: Option<Sender<WorkerCmd>>,
@@ -191,10 +206,11 @@ impl LlmManager {
         Self {
             cache_dir,
             custom_gguf: String::new(),
+            model_label: DEFAULT_DISPLAY_MODEL.to_string(),
             phase: initial_phase,
             output: String::new(),
             loaded: false,
-            loaded_paths: None,
+            loaded_path: None,
             active_job: 0,
             cancel: Arc::new(AtomicBool::new(false)),
             tx: None,
@@ -209,7 +225,7 @@ impl LlmManager {
     }
 
     pub fn display_model(&self) -> &str {
-        "Qwen2.5-0.5B-Instruct (Q4_K_M)"
+        &self.model_label
     }
 
     pub fn ensure_probed(&mut self, _repaint: &eframe::egui::Context) {}
@@ -268,16 +284,14 @@ impl LlmManager {
             + file_len_if_regular(&self.default_tokenizer_path())
     }
 
-    /// Download model + tokenizer into cache dir without generating (background thread, cancellable).
+    /// Download model GGUF into cache dir without generating (background thread, cancellable).
     pub fn start_download(&mut self, repaint: eframe::egui::Context) {
         self.poll();
         if self.is_busy() {
             return;
         }
 
-        let model_ready = is_valid_cached_file(&self.default_model_path());
-        let tok_ready = is_valid_cached_file(&self.default_tokenizer_path());
-        if model_ready && tok_ready {
+        if is_valid_cached_file(&self.default_model_path()) {
             self.phase = LlmPhase::Ready;
             repaint.request_repaint();
             return;
@@ -287,18 +301,10 @@ impl LlmManager {
         self.active_job = self.active_job.wrapping_add(1);
         let job_id = self.active_job;
 
-        self.phase = if !model_ready {
-            LlmPhase::Downloading {
-                file: MODEL_FILENAME.to_string(),
-                downloaded: 0,
-                total: MODEL_APPROX_BYTES,
-            }
-        } else {
-            LlmPhase::Downloading {
-                file: TOKENIZER_FILENAME.to_string(),
-                downloaded: 0,
-                total: TOKENIZER_APPROX_BYTES,
-            }
+        self.phase = LlmPhase::Downloading {
+            file: MODEL_FILENAME.to_string(),
+            downloaded: 0,
+            total: MODEL_APPROX_BYTES,
         };
         repaint.request_repaint();
 
@@ -307,7 +313,7 @@ impl LlmManager {
         }
     }
 
-    /// Download (if needed and using default path), load (keeping cached in worker thread RAM across calls),
+    /// Download (if needed and using default path), load (cached on the accelerator/RAM across calls),
     /// and stream a crisp 3-5 sentence explanation grounded in `input`.
     pub fn explain(&mut self, input: ReactionPromptInput, repaint: eframe::egui::Context) {
         self.poll();
@@ -315,8 +321,8 @@ impl LlmManager {
             return;
         }
 
-        let (gguf_path, tok_path, allow_download_gguf) =
-            match resolve_target_paths(&self.cache_dir, &self.custom_gguf) {
+        let (gguf_path, allow_download_gguf) =
+            match resolve_target_path(&self.cache_dir, &self.custom_gguf) {
                 Ok(resolved) => resolved,
                 Err(msg) => {
                     self.phase = LlmPhase::Error(msg);
@@ -326,7 +332,6 @@ impl LlmManager {
             };
 
         let need_gguf = allow_download_gguf && !is_valid_cached_file(&gguf_path);
-        let need_tok = !is_valid_cached_file(&tok_path);
 
         self.cancel.store(false, Ordering::SeqCst);
         self.output.clear();
@@ -339,18 +344,7 @@ impl LlmManager {
                 downloaded: 0,
                 total: MODEL_APPROX_BYTES,
             }
-        } else if need_tok {
-            LlmPhase::Downloading {
-                file: TOKENIZER_FILENAME.to_string(),
-                downloaded: 0,
-                total: TOKENIZER_APPROX_BYTES,
-            }
-        } else if self.loaded
-            && self
-                .loaded_paths
-                .as_ref()
-                .is_some_and(|(g, t)| g == &gguf_path && t == &tok_path)
-        {
+        } else if self.loaded && self.loaded_path.as_ref().is_some_and(|g| g == &gguf_path) {
             LlmPhase::Generating { tokens: 0 }
         } else {
             LlmPhase::Loading
@@ -378,11 +372,12 @@ impl LlmManager {
         self.output.clear();
     }
 
-    /// Drop the loaded model weights from RAM (keeps files on disk).
+    /// Drop the loaded model weights from GPU/RAM (keeps files on disk).
     pub fn unload(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
         self.loaded = false;
-        self.loaded_paths = None;
+        self.loaded_path = None;
+        self.model_label = DEFAULT_DISPLAY_MODEL.to_string();
         if let Some(tx) = &self.tx {
             let _ = tx.send(WorkerCmd::Unload { ack: None });
         }
@@ -405,7 +400,8 @@ impl LlmManager {
             }
         }
         self.loaded = false;
-        self.loaded_paths = None;
+        self.loaded_path = None;
+        self.model_label = DEFAULT_DISPLAY_MODEL.to_string();
 
         let model_path = self.default_model_path();
         let tok_path = self.default_tokenizer_path();
@@ -450,13 +446,14 @@ impl LlmManager {
                     job_id,
                     loaded,
                     gguf_path,
-                    tokenizer_path,
+                    device_label,
                 } => {
                     self.loaded = loaded;
-                    self.loaded_paths = if loaded {
-                        Some((gguf_path, tokenizer_path))
+                    self.loaded_path = if loaded { Some(gguf_path) } else { None };
+                    self.model_label = if loaded {
+                        format!("Qwen2.5-0.5B-Instruct ({device_label})")
                     } else {
-                        None
+                        DEFAULT_DISPLAY_MODEL.to_string()
                     };
                     if job_id != self.active_job && !self.is_busy() {
                         self.phase = self.idle_phase();
@@ -465,7 +462,8 @@ impl LlmManager {
                 WorkerEvent::Unloaded { min_job_id } => {
                     if self.active_job <= min_job_id {
                         self.loaded = false;
-                        self.loaded_paths = None;
+                        self.loaded_path = None;
+                        self.model_label = DEFAULT_DISPLAY_MODEL.to_string();
                     }
                 }
                 WorkerEvent::Delta {
@@ -495,7 +493,8 @@ impl LlmManager {
             self.tx = None;
             self.rx = None;
             self.loaded = false;
-            self.loaded_paths = None;
+            self.loaded_path = None;
+            self.model_label = DEFAULT_DISPLAY_MODEL.to_string();
             if self.is_busy() {
                 self.phase =
                     LlmPhase::Error("Local LLM worker thread stopped unexpectedly.".to_string());
@@ -521,7 +520,8 @@ impl LlmManager {
             self.tx = None;
             self.rx = None;
             self.loaded = false;
-            self.loaded_paths = None;
+            self.loaded_path = None;
+            self.model_label = DEFAULT_DISPLAY_MODEL.to_string();
             self.ensure_worker()?;
             self.tx
                 .as_ref()
@@ -626,7 +626,7 @@ fn ensure_default_downloads(
 ) -> Result<TaskOutcome, String> {
     let model_dest = cache_dir.join(MODEL_FILENAME);
     if !is_valid_cached_file(&model_dest) {
-        if let TaskOutcome::Cancelled = download_file(
+        return download_file(
             MODEL_URL,
             &model_dest,
             MODEL_FILENAME,
@@ -635,25 +635,8 @@ fn ensure_default_downloads(
             cancel,
             ev_tx,
             repaint,
-        )? {
-            return Ok(TaskOutcome::Cancelled);
-        }
-    }
-
-    let tok_dest = cache_dir.join(TOKENIZER_FILENAME);
-    if !is_valid_cached_file(&tok_dest) {
-        return download_file(
-            TOKENIZER_URL,
-            &tok_dest,
-            TOKENIZER_FILENAME,
-            TOKENIZER_APPROX_BYTES,
-            job_id,
-            cancel,
-            ev_tx,
-            repaint,
         );
     }
-
     Ok(TaskOutcome::Completed)
 }
 
@@ -668,7 +651,7 @@ fn run_explain(
     ev_tx: &Sender<WorkerEvent>,
     repaint: &eframe::egui::Context,
 ) -> Result<TaskOutcome, String> {
-    let (gguf_path, tok_path, allow_download_gguf) = resolve_target_paths(cache_dir, custom_gguf)?;
+    let (gguf_path, allow_download_gguf) = resolve_target_path(cache_dir, custom_gguf)?;
 
     if allow_download_gguf && !is_valid_cached_file(&gguf_path) {
         if let TaskOutcome::Cancelled = download_file(
@@ -685,29 +668,13 @@ fn run_explain(
         }
     }
 
-    if !is_valid_cached_file(&tok_path) {
-        if let TaskOutcome::Cancelled = download_file(
-            TOKENIZER_URL,
-            &tok_path,
-            TOKENIZER_FILENAME,
-            TOKENIZER_APPROX_BYTES,
-            job_id,
-            cancel,
-            ev_tx,
-            repaint,
-        )? {
-            return Ok(TaskOutcome::Cancelled);
-        }
-    }
-
     if cancel.load(Ordering::Relaxed) {
         return Ok(TaskOutcome::Cancelled);
     }
 
-    let needs_reload = match loaded.as_ref() {
-        Some(active) => active.gguf_path != gguf_path || active.tokenizer_path != tok_path,
-        None => true,
-    };
+    let needs_reload = loaded
+        .as_ref()
+        .is_none_or(|active| active.gguf_path != gguf_path);
 
     if needs_reload {
         *loaded = None;
@@ -719,7 +686,8 @@ fn run_explain(
                 phase: LlmPhase::Loading,
             },
         );
-        let state = load_model(&gguf_path, &tok_path)?;
+        let state = load_model(&gguf_path)?;
+        let device_label = state.device_label.clone();
         *loaded = Some(state);
         emit_event(
             ev_tx,
@@ -728,7 +696,7 @@ fn run_explain(
                 job_id,
                 loaded: true,
                 gguf_path,
-                tokenizer_path: tok_path,
+                device_label,
             },
         );
     }
@@ -738,55 +706,105 @@ fn run_explain(
     }
 
     let active = loaded
-        .as_mut()
+        .as_ref()
         .ok_or_else(|| "Model weights were not loaded.".to_string())?;
-    let outcome = generate_explanation(active, input, job_id, cancel, ev_tx, repaint);
-    active.model.clear_kv_cache();
-    outcome
+    generate_explanation(active, input, job_id, cancel, ev_tx, repaint)
 }
 
-fn load_model(gguf_path: &Path, tokenizer_path: &Path) -> Result<LoadedModel, String> {
-    let file = File::open(gguf_path)
-        .map_err(|err| format!("Failed to open GGUF file '{}': {err}", gguf_path.display()))?;
-    let mut reader = BufReader::new(file);
-    let content = gguf_file::Content::read(&mut reader)
-        .map_err(|err| format!("Invalid GGUF header in '{}': {err}", gguf_path.display()))?;
+fn is_software_device(description: &str) -> bool {
+    let lower = description.to_ascii_lowercase();
+    lower.contains("llvmpipe")
+        || lower.contains("lavapipe")
+        || lower.contains("swiftshader")
+        || lower.contains("microsoft basic render")
+}
 
-    let mut eos_tokens = HashSet::from([QWEN_IM_END_TOKEN, QWEN_ENDOFTEXT_TOKEN]);
-    if let Some(id) = content
-        .metadata
-        .get("tokenizer.ggml.eos_token_id")
-        .and_then(|v| v.to_u32().ok())
-    {
-        eos_tokens.insert(id);
+fn device_priority(dev: &LlamaBackendDevice) -> Option<u8> {
+    if is_software_device(&dev.description) {
+        return None;
     }
+    match dev.device_type {
+        LlamaBackendDeviceType::Accelerator => Some(3),
+        LlamaBackendDeviceType::Gpu => Some(2),
+        LlamaBackendDeviceType::IntegratedGpu => Some(1),
+        LlamaBackendDeviceType::Cpu | LlamaBackendDeviceType::Unknown => None,
+    }
+}
 
-    let model = ModelWeights::from_gguf(content, &mut reader, &Device::Cpu)
-        .map_err(|err| format!("Failed to load Qwen2 weights: {err}"))?;
+fn pick_compute_device(devices: &[LlamaBackendDevice]) -> Option<&LlamaBackendDevice> {
+    devices
+        .iter()
+        .filter_map(|dev| Some((device_priority(dev)?, dev.memory_total, dev)))
+        .max_by_key(|(prio, mem, _)| (*prio, *mem))
+        .map(|(_, _, dev)| dev)
+}
 
-    let tokenizer = Tokenizer::from_file(tokenizer_path).map_err(|err| {
-        format!(
-            "Failed to load tokenizer '{}': {err}",
-            tokenizer_path.display()
-        )
-    })?;
-    for tok in ["<|im_end|>", "<|endoftext|>"] {
-        if let Some(id) = tokenizer.token_to_id(tok) {
-            eos_tokens.insert(id);
+fn format_device_label(dev: Option<&LlamaBackendDevice>) -> String {
+    let Some(dev) = dev else {
+        return "CPU".to_string();
+    };
+    let raw = if dev.description.trim().is_empty() {
+        dev.name.trim()
+    } else {
+        dev.description.trim()
+    };
+    let clean = raw
+        .split_once(" (")
+        .map(|(head, _)| head.trim())
+        .filter(|head| !head.is_empty())
+        .unwrap_or(raw);
+    let prefix = match dev.device_type {
+        LlamaBackendDeviceType::Accelerator => "NPU",
+        _ => dev.backend.trim(),
+    };
+    if prefix.is_empty() {
+        clean.to_string()
+    } else {
+        format!("{prefix}: {clean}")
+    }
+}
+
+fn load_model(gguf_path: &Path) -> Result<LoadedModel, String> {
+    let backend = llama_backend()?;
+    let devices = list_llama_ggml_backend_devices();
+    let preferred = pick_compute_device(&devices);
+
+    if let Some(dev) = preferred {
+        if let Ok(params) = LlamaModelParams::default()
+            .with_n_gpu_layers(ALL_GPU_LAYERS)
+            .with_devices(&[dev.index])
+        {
+            if let Ok(model) = LlamaModel::load_from_file(backend, gguf_path, &params) {
+                return Ok(LoadedModel {
+                    model,
+                    gguf_path: gguf_path.to_path_buf(),
+                    device_label: format_device_label(Some(dev)),
+                });
+            }
         }
     }
 
+    let cpu_params = LlamaModelParams::default().with_n_gpu_layers(0);
+    let model = LlamaModel::load_from_file(backend, gguf_path, &cpu_params).map_err(|err| {
+        format!(
+            "Failed to load GGUF model '{}': {err}",
+            gguf_path.display()
+        )
+    })?;
+    let device_label = if preferred.is_some() {
+        "CPU (fallback)".to_string()
+    } else {
+        "CPU".to_string()
+    };
     Ok(LoadedModel {
         model,
-        tokenizer,
         gguf_path: gguf_path.to_path_buf(),
-        tokenizer_path: tokenizer_path.to_path_buf(),
-        eos_tokens,
+        device_label,
     })
 }
 
 fn generate_explanation(
-    active: &mut LoadedModel,
+    active: &LoadedModel,
     input: &ReactionPromptInput,
     job_id: u64,
     cancel: &AtomicBool,
@@ -802,65 +820,86 @@ fn generate_explanation(
         },
     );
 
+    let backend = llama_backend()?;
+    let vocab = active.model.vocab();
     let prompt = build_prompt(input);
-    let encoding = active
-        .tokenizer
-        .encode(prompt, true)
-        .map_err(|err| format!("Failed to tokenize prompt: {err}"))?;
-    let prompt_tokens = encoding.get_ids();
+    let prompt_tokens = vocab.tokenize(prompt.as_bytes(), false, true);
     if prompt_tokens.is_empty() {
         return Err("Prompt produced zero tokens.".to_string());
     }
 
-    active.model.clear_kv_cache();
+    let needed_ctx = prompt_tokens.len().saturating_add(MAX_TOKENS).saturating_add(64);
+    let n_ctx = needed_ctx.clamp(1024, MAX_CTX_TOKENS);
+    if prompt_tokens.len() >= n_ctx {
+        return Err(format!(
+            "Prompt is too long ({} tokens, max {}).",
+            prompt_tokens.len(),
+            n_ctx - 1
+        ));
+    }
+
+    let threads = thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8) as i32)
+        .unwrap_or(4);
+    let ctx_params = LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(n_ctx as u32))
+        .with_n_batch(BATCH_TOKENS as u32)
+        .with_n_threads(threads)
+        .with_n_threads_batch(threads);
+    let mut ctx = active
+        .model
+        .new_context(backend, ctx_params)
+        .map_err(|err| format!("Failed to create inference context: {err}"))?;
+
+    let mut batch = LlamaBatch::new(BATCH_TOKENS, 1);
+    let total_prompt = prompt_tokens.len();
+    let mut pos: i32 = 0;
+    let mut last_logits_idx: i32 = 0;
+    for chunk in prompt_tokens.chunks(BATCH_TOKENS) {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(TaskOutcome::Cancelled);
+        }
+        batch.clear();
+        for (i, &tok) in chunk.iter().enumerate() {
+            let is_last = (pos as usize) + 1 == total_prompt;
+            batch
+                .add(tok, pos, &[0], is_last)
+                .map_err(|err| format!("Failed to enqueue prompt token: {err}"))?;
+            if is_last {
+                last_logits_idx = i as i32;
+            }
+            pos += 1;
+        }
+        ctx.decode(&mut batch)
+            .map_err(|err| format!("Model prefill failed: {err}"))?;
+    }
 
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
+        .map(|d| (d.as_nanos() & u128::from(u32::MAX)) as u32)
         .unwrap_or(42);
-    let mut logits_processor = LogitsProcessor::new(seed, Some(TEMPERATURE), Some(TOP_P));
+    let mut sampler = LlamaSampler::chain_simple([
+        LlamaSampler::penalties(vocab.n_tokens(), REPEAT_LAST_N, REPEAT_PENALTY, 0.0, 0.0),
+        LlamaSampler::top_p(TOP_P, 1),
+        LlamaSampler::temp(TEMPERATURE),
+        LlamaSampler::dist(seed),
+    ]);
 
-    let prefill = Tensor::new(prompt_tokens, &Device::Cpu)
-        .and_then(|t| t.unsqueeze(0))
-        .map_err(|err| format!("Failed to create prompt tensor: {err}"))?;
-    let mut logits = active
-        .model
-        .forward(&prefill, 0)
-        .map_err(|err| format!("Model prefill failed: {err}"))?;
-
-    let mut index_pos = prompt_tokens.len();
-    let mut generated_tokens: Vec<u32> = Vec::with_capacity(MAX_TOKENS);
+    let mut raw_bytes: Vec<u8> = Vec::new();
     let mut emitted = String::new();
-
     for step in 0..MAX_TOKENS {
         if cancel.load(Ordering::Relaxed) {
             return Ok(TaskOutcome::Cancelled);
         }
 
-        let step_logits = logits
-            .squeeze(0)
-            .and_then(|t| t.to_dtype(DType::F32))
-            .map_err(|err| format!("Failed to extract token logits: {err}"))?;
-        let step_logits = if generated_tokens.is_empty() {
-            step_logits
-        } else {
-            let start = generated_tokens.len().saturating_sub(REPEAT_LAST_N);
-            apply_repeat_penalty(&step_logits, REPEAT_PENALTY, &generated_tokens[start..])
-                .map_err(|err| format!("Failed to apply repeat penalty: {err}"))?
-        };
-
-        let next_token = logits_processor
-            .sample(&step_logits)
-            .map_err(|err| format!("Token sampling failed: {err}"))?;
-        if active.eos_tokens.contains(&next_token) {
+        let next_token = sampler.sample(&ctx, last_logits_idx);
+        if vocab.is_eog(next_token) {
             break;
         }
 
-        generated_tokens.push(next_token);
-        let decoded = active
-            .tokenizer
-            .decode(&generated_tokens, true)
-            .map_err(|err| format!("Failed to decode generated tokens: {err}"))?;
+        raw_bytes.extend_from_slice(&vocab.token_to_piece(next_token, false, None));
+        let token_count = step + 1;
+        let decoded = String::from_utf8_lossy(&raw_bytes);
         let stable = decoded.trim_start().trim_end_matches('\u{FFFD}');
         if let Some(delta) = stable.strip_prefix(&emitted) {
             if !delta.is_empty() {
@@ -872,7 +911,7 @@ fn generate_explanation(
                     WorkerEvent::Delta {
                         job_id,
                         text: delta_owned,
-                        tokens: generated_tokens.len(),
+                        tokens: token_count,
                     },
                 );
             } else {
@@ -882,7 +921,7 @@ fn generate_explanation(
                     WorkerEvent::Phase {
                         job_id,
                         phase: LlmPhase::Generating {
-                            tokens: generated_tokens.len(),
+                            tokens: token_count,
                         },
                     },
                 );
@@ -894,24 +933,24 @@ fn generate_explanation(
                 WorkerEvent::Phase {
                     job_id,
                     phase: LlmPhase::Generating {
-                        tokens: generated_tokens.len(),
+                        tokens: token_count,
                     },
                 },
             );
         }
 
-        if step + 1 == MAX_TOKENS || cancel.load(Ordering::Relaxed) {
+        if token_count == MAX_TOKENS || cancel.load(Ordering::Relaxed) {
             break;
         }
 
-        let next_input = Tensor::new(&[next_token], &Device::Cpu)
-            .and_then(|t| t.unsqueeze(0))
-            .map_err(|err| format!("Failed to create token tensor: {err}"))?;
-        logits = active
-            .model
-            .forward(&next_input, index_pos)
+        batch.clear();
+        batch
+            .add(next_token, pos, &[0], true)
+            .map_err(|err| format!("Failed to enqueue decode token: {err}"))?;
+        ctx.decode(&mut batch)
             .map_err(|err| format!("Model decode step failed: {err}"))?;
-        index_pos += 1;
+        last_logits_idx = 0;
+        pos += 1;
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -1267,14 +1306,10 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn resolve_target_paths(cache_dir: &Path, custom_gguf: &str) -> Result<(PathBuf, PathBuf, bool), String> {
+fn resolve_target_path(cache_dir: &Path, custom_gguf: &str) -> Result<(PathBuf, bool), String> {
     let trimmed = custom_gguf.trim();
     if trimmed.is_empty() {
-        return Ok((
-            cache_dir.join(MODEL_FILENAME),
-            cache_dir.join(TOKENIZER_FILENAME),
-            true,
-        ));
+        return Ok((cache_dir.join(MODEL_FILENAME), true));
     }
 
     let gguf_path = PathBuf::from(trimmed);
@@ -1287,13 +1322,7 @@ fn resolve_target_paths(cache_dir: &Path, custom_gguf: &str) -> Result<(PathBuf,
         ));
     }
 
-    let sibling_tok = gguf_path.parent().map(|dir| dir.join("tokenizer.json"));
-    let tok_path = match sibling_tok {
-        Some(path) if is_valid_cached_file(&path) => path,
-        _ => cache_dir.join(TOKENIZER_FILENAME),
-    };
-
-    Ok((gguf_path, tok_path, false))
+    Ok((gguf_path, false))
 }
 
 fn resolve_cache_dir() -> PathBuf {
@@ -1362,7 +1391,6 @@ fn is_valid_cached_file(path: &Path) -> bool {
 
 fn has_default_files(cache_dir: &Path) -> bool {
     is_valid_cached_file(&cache_dir.join(MODEL_FILENAME))
-        && is_valid_cached_file(&cache_dir.join(TOKENIZER_FILENAME))
 }
 
 fn remove_if_exists(path: &Path) -> Result<(), String> {
@@ -1447,5 +1475,72 @@ mod tests {
             LlmPhase::NotDownloaded
         };
         assert_eq!(mgr.phase(), &expected_phase);
+    }
+
+    #[test]
+    fn pick_compute_device_ranks_accelerator_then_gpu_then_igpu_skipping_software() {
+        let mk = |index, device_type, backend: &str, description: &str, memory_total| {
+            LlamaBackendDevice {
+                index,
+                name: format!("{backend}{index}"),
+                description: description.to_string(),
+                backend: backend.to_string(),
+                memory_total,
+                memory_free: memory_total,
+                device_type,
+            }
+        };
+        let sw_only = vec![
+            mk(0, LlamaBackendDeviceType::Cpu, "CPU", "x86_64", 32),
+            mk(1, LlamaBackendDeviceType::IntegratedGpu, "Vulkan", "llvmpipe (LLVM 19)", 32),
+        ];
+        assert!(pick_compute_device(&sw_only).is_none());
+
+        let igpu = vec![
+            sw_only[0].clone(),
+            mk(1, LlamaBackendDeviceType::IntegratedGpu, "Vulkan", "AMD Radeon 890M Graphics (RADV STRIX1)", 16),
+        ];
+        let picked = pick_compute_device(&igpu).unwrap();
+        assert_eq!(picked.index, 1);
+        assert_eq!(format_device_label(Some(picked)), "Vulkan: AMD Radeon 890M Graphics");
+
+        let with_dgpu = vec![
+            igpu[1].clone(),
+            mk(2, LlamaBackendDeviceType::Gpu, "Vulkan", "NVIDIA GeForce RTX 4060 Ti", 16),
+        ];
+        assert_eq!(pick_compute_device(&with_dgpu).unwrap().index, 2);
+
+        let with_npu = vec![
+            with_dgpu[1].clone(),
+            mk(3, LlamaBackendDeviceType::Accelerator, "OpenVINO", "Intel AI Boost", 8),
+        ];
+        let npu = pick_compute_device(&with_npu).unwrap();
+        assert_eq!(npu.index, 3);
+        assert_eq!(format_device_label(Some(npu)), "NPU: Intel AI Boost");
+    }
+
+    #[test]
+    #[ignore = "requires locally cached Qwen2.5-0.5B GGUF model"]
+    fn live_cached_model_generates_on_preferred_device() {
+        let mgr = LlmManager::new();
+        let loaded = load_model(&mgr.default_model_path()).expect("load cached gguf");
+        eprintln!("LOADED DEVICE: {}", loaded.device_label);
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        let ctx = eframe::egui::Context::default();
+        let t0 = std::time::Instant::now();
+        let outcome = generate_explanation(&loaded, &sample_input(Lang::En), 1, &cancel, &tx, &ctx)
+            .expect("generate explanation");
+        assert!(matches!(outcome, TaskOutcome::Completed));
+        let mut out = String::new();
+        let mut tokens = 0usize;
+        for ev in rx.try_iter() {
+            if let WorkerEvent::Delta { text, tokens: n, .. } = ev {
+                out.push_str(&text);
+                tokens = n;
+            }
+        }
+        eprintln!("GENERATED {tokens} tokens in {:.2?} ({:.1} tok/s): {out}", t0.elapsed(), tokens as f64 / t0.elapsed().as_secs_f64());
+        assert!(!out.trim().is_empty());
     }
 }

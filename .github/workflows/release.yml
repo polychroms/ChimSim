@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.3.0)'
+        description: 'Release tag (e.g. v0.3.1)'
         required: true
-        default: 'v0.3.0'
+        default: 'v0.3.1'
         type: string
 
 permissions:
@@ -17,22 +17,24 @@ permissions:
 
 jobs:
   linux:
-    name: Linux (${{ matrix.arch }})
+    name: Linux (${{ matrix.arch }}, ${{ matrix.variant }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        variant: [ai, no-ai]
+        arch: [x86_64, aarch64]
         include:
-          - os: ubuntu-24.04
+          - arch: x86_64
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            arch: x86_64
             deb_arch: amd64
             rpm_arch: x86_64
             pacman_arch: x86_64
             appimage_arch: x86_64
-          - os: ubuntu-24.04-arm
+          - arch: aarch64
+            os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            arch: aarch64
             deb_arch: arm64
             rpm_arch: aarch64
             pacman_arch: aarch64
@@ -70,11 +72,18 @@ jobs:
           echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
 
       - name: Install build and packaging dependencies
+        env:
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
+          EXTRA_PKGS=()
+          if [ "${VARIANT}" = "ai" ]; then
+            EXTRA_PKGS=(cmake g++ libclang-dev libvulkan-dev glslc)
+          fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
+            "${EXTRA_PKGS[@]}" \
             libx11-dev \
             libxcb-render0-dev \
             libxcb-shape0-dev \
@@ -99,14 +108,19 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux-${{ matrix.target }}
+          key: linux-${{ matrix.target }}-${{ matrix.variant }}
 
       - name: Build release binary
         env:
           TARGET: ${{ matrix.target }}
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
-          cargo build --release --locked --target "${TARGET}"
+          FEAT_ARGS=()
+          if [ "${VARIANT}" = "no-ai" ]; then
+            FEAT_ARGS=(--no-default-features)
+          fi
+          cargo build --release --locked --target "${TARGET}" "${FEAT_ARGS[@]}"
           strip "target/${TARGET}/release/chimsim"
           file "target/${TARGET}/release/chimsim"
 
@@ -140,9 +154,10 @@ jobs:
       - name: Package generic tarball (.tar.gz)
         env:
           ARCH: ${{ matrix.arch }}
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
-          PKG_DIR="pkg-tar/ChimSim-${TAG}-linux-${ARCH}"
+          PKG_DIR="pkg-tar/ChimSim-${TAG}-linux-${ARCH}-${VARIANT}"
           rm -rf pkg-tar
           mkdir -p "${PKG_DIR}"
           install -Dm755 stage/chimsim "${PKG_DIR}/chimsim"
@@ -185,12 +200,13 @@ jobs:
           EOF
           chmod 0755 "${PKG_DIR}/install.sh"
           tar -C pkg-tar --numeric-owner --owner=0 --group=0 -czf \
-            "release-out/ChimSim-${TAG}-linux-${ARCH}.tar.gz" \
-            "ChimSim-${TAG}-linux-${ARCH}"
+            "release-out/ChimSim-${TAG}-linux-${ARCH}-${VARIANT}.tar.gz" \
+            "ChimSim-${TAG}-linux-${ARCH}-${VARIANT}"
 
       - name: Package Debian archive (.deb)
         env:
           DEB_ARCH: ${{ matrix.deb_arch }}
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
           rm -rf pkg-deb
@@ -202,6 +218,10 @@ jobs:
           INSTALLED_SIZE="$(du -sk pkg-deb/usr | awk '{print $1}')"
           mkdir -p pkg-deb/DEBIAN
           chmod 0755 pkg-deb/DEBIAN
+          DEB_DEPS="libc6, libgcc-s1, libgl1 | libegl1, libx11-6 | libwayland-client0, libxkbcommon0"
+          if [ "${VARIANT}" = "ai" ]; then
+            DEB_DEPS="libc6, libgcc-s1, libstdc++6, libvulkan1, libgl1 | libegl1, libx11-6 | libwayland-client0, libxkbcommon0"
+          fi
           cat <<EOF > pkg-deb/DEBIAN/control
           Package: chimsim
           Version: ${VERSION}
@@ -209,7 +229,7 @@ jobs:
           Priority: optional
           Architecture: ${DEB_ARCH}
           Installed-Size: ${INSTALLED_SIZE}
-          Depends: libc6, libgcc-s1, libgl1 | libegl1, libx11-6 | libwayland-client0, libxkbcommon0
+          Depends: ${DEB_DEPS}
           Maintainer: PolyChroms <https://github.com/polychroms/ChimSim>
           Homepage: https://github.com/polychroms/ChimSim
           Description: Pure-Rust 2D chemistry equation and experiment calculator
@@ -221,11 +241,12 @@ jobs:
           EOF
           chmod 0644 pkg-deb/DEBIAN/control
           dpkg-deb --root-owner-group --build pkg-deb \
-            "release-out/chimsim_${VERSION}_${DEB_ARCH}.deb"
+            "release-out/chimsim_${VERSION}_${DEB_ARCH}-${VARIANT}.deb"
 
       - name: Package RPM archive (.rpm)
         env:
           RPM_ARCH: ${{ matrix.rpm_arch }}
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
           TOPDIR="${PWD}/pkg-rpm"
@@ -233,6 +254,10 @@ jobs:
           rm -rf "${TOPDIR}"
           mkdir -p "${TOPDIR}"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
           cp stage/chimsim stage/chimsim.desktop stage/chimsim.png stage/chimsim.svg stage/LICENSE "${TOPDIR}/SOURCES/"
+          RPM_EXTRA_REQ=""
+          if [ "${VARIANT}" = "ai" ]; then
+            RPM_EXTRA_REQ=$'Requires:       libstdc++\nRequires:       vulkan-loader'
+          fi
           cat <<EOF > "${TOPDIR}/SPECS/chimsim.spec"
           %global debug_package %{nil}
           %global _build_id_links none
@@ -247,6 +272,7 @@ jobs:
           AutoReqProv:    no
           Requires:       glibc
           Requires:       (libgcc or libgcc_s1)
+          ${RPM_EXTRA_REQ}
           Requires:       (libGL.so.1()(64bit) or libEGL.so.1()(64bit))
 
           %description
@@ -274,11 +300,12 @@ jobs:
           rpmbuild --define "_topdir ${TOPDIR}" -bb --target "${RPM_ARCH}" \
             "${TOPDIR}/SPECS/chimsim.spec"
           cp "${TOPDIR}/RPMS/${RPM_ARCH}/chimsim-${RPM_VERSION}-1.${RPM_ARCH}.rpm" \
-            "release-out/chimsim-${VERSION}-1.${RPM_ARCH}.rpm"
+            "release-out/chimsim-${VERSION}-1.${RPM_ARCH}-${VARIANT}.rpm"
 
       - name: Package Arch Linux archive (.pkg.tar.zst)
         env:
           PACMAN_ARCH: ${{ matrix.pacman_arch }}
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
           OUT_DIR="${PWD}/release-out"
@@ -307,6 +334,9 @@ jobs:
           depend = libglvnd
           depend = libxkbcommon
           EOF
+          if [ "${VARIANT}" = "ai" ]; then
+            echo "depend = vulkan-loader" >> pkg-arch/.PKGINFO
+          fi
           chmod 0644 pkg-arch/.PKGINFO
           (
             cd pkg-arch
@@ -314,7 +344,7 @@ jobs:
               --options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' \
               --uid 0 --gid 0 .PKGINFO usr
             LANG=C tar --numeric-owner --owner=0 --group=0 --zstd -cf \
-              "${OUT_DIR}/chimsim-${VERSION}-1-${PACMAN_ARCH}.pkg.tar.zst" \
+              "${OUT_DIR}/chimsim-${VERSION}-1-${PACMAN_ARCH}-${VARIANT}.pkg.tar.zst" \
               .PKGINFO .MTREE usr
           )
 
@@ -322,6 +352,7 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           APPIMAGE_ARCH: ${{ matrix.appimage_arch }}
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
           TOOL="appimagetool-${APPIMAGE_ARCH}.AppImage"
@@ -344,19 +375,23 @@ jobs:
           chmod 0755 ChimSim.AppDir/AppRun
           APPIMAGE_EXTRACT_AND_RUN=1 ARCH="${APPIMAGE_ARCH}" \
             "./${TOOL}" --no-appstream ChimSim.AppDir \
-            "release-out/ChimSim-${TAG}-linux-${ARCH}.AppImage"
-          chmod 0755 "release-out/ChimSim-${TAG}-linux-${ARCH}.AppImage"
+            "release-out/ChimSim-${TAG}-linux-${ARCH}-${VARIANT}.AppImage"
+          chmod 0755 "release-out/ChimSim-${TAG}-linux-${ARCH}-${VARIANT}.AppImage"
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: chimsim-linux-${{ matrix.arch }}
+          name: chimsim-linux-${{ matrix.arch }}-${{ matrix.variant }}
           path: release-out/*
           if-no-files-found: error
 
   windows:
-    name: Windows (x86_64)
+    name: Windows (x86_64, ${{ matrix.variant }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [ai, no-ai]
     steps:
       - name: Checkout repository (SHA-256)
         shell: bash
@@ -396,16 +431,33 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-x86_64-pc-windows-msvc
+          key: windows-x86_64-pc-windows-msvc-${{ matrix.variant }}
+
+      - name: Install Vulkan SDK
+        if: matrix.variant == 'ai'
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: latest
+          cache: true
 
       - name: Build release binary
         shell: pwsh
+        env:
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+          VARIANT: ${{ matrix.variant }}
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($env:VARIANT -eq 'ai') {
+            $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
+            cargo build --release --locked --target x86_64-pc-windows-msvc
+          } else {
+            cargo build --release --locked --target x86_64-pc-windows-msvc --no-default-features
+          }
 
       - name: Package portable ZIP and NSIS installer
         shell: pwsh
+        env:
+          VARIANT: ${{ matrix.variant }}
         run: |
           $ErrorActionPreference = 'Stop'
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue pkg-win, release-out
@@ -415,7 +467,7 @@ jobs:
           Copy-Item README.md pkg-win\README.md
 
           Compress-Archive -Path pkg-win\* `
-            -DestinationPath "release-out\ChimSim-$($env:TAG)-windows-x86_64.zip" `
+            -DestinationPath "release-out\ChimSim-$($env:TAG)-windows-x86_64-$($env:VARIANT).zip" `
             -Force
 
           $hasIcon = $false
@@ -541,7 +593,7 @@ jobs:
 
           $nsisArgs = @(
             "/DVERSION=$($env:VERSION)",
-            "/DOUTFILE=release-out\ChimSim-$($env:TAG)-windows-x86_64-setup.exe"
+            "/DOUTFILE=release-out\ChimSim-$($env:TAG)-windows-x86_64-$($env:VARIANT)-setup.exe"
           )
           if ($hasIcon) {
             $nsisArgs += '/DHAS_ICON'
@@ -556,21 +608,23 @@ jobs:
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: chimsim-windows-x86_64
+          name: chimsim-windows-x86_64-${{ matrix.variant }}
           path: release-out/*
           if-no-files-found: error
 
   macos:
-    name: macOS (${{ matrix.arch }})
+    name: macOS (${{ matrix.arch }}, ${{ matrix.variant }})
     runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
+        variant: [ai, no-ai]
+        arch: [arm64, x86_64]
         include:
-          - target: aarch64-apple-darwin
-            arch: arm64
-          - target: x86_64-apple-darwin
-            arch: x86_64
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
     steps:
       - name: Checkout repository (SHA-256)
         shell: bash
@@ -611,19 +665,26 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-${{ matrix.target }}
+          key: macos-${{ matrix.target }}-${{ matrix.variant }}
 
       - name: Build release binary
         env:
           TARGET: ${{ matrix.target }}
+          VARIANT: ${{ matrix.variant }}
+          CMAKE_OSX_ARCHITECTURES: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          cargo build --release --locked --target "${TARGET}"
+          FEAT_ARGS=()
+          if [ "${VARIANT}" = "no-ai" ]; then
+            FEAT_ARGS=(--no-default-features)
+          fi
+          cargo build --release --locked --target "${TARGET}" "${FEAT_ARGS[@]}"
 
       - name: Package app bundle and DMG
         env:
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
+          VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
           rm -rf ChimSim.iconset ChimSim.icns ChimSim.app dmg-stage release-out
@@ -690,12 +751,12 @@ jobs:
             -srcfolder dmg-stage \
             -ov \
             -format UDZO \
-            "release-out/ChimSim-${TAG}-macos-${ARCH}.dmg"
+            "release-out/ChimSim-${TAG}-macos-${ARCH}-${VARIANT}.dmg"
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: chimsim-macos-${{ matrix.arch }}
+          name: chimsim-macos-${{ matrix.arch }}-${{ matrix.variant }}
           path: release-out/*
           if-no-files-found: error
 
@@ -760,17 +821,17 @@ jobs:
           - Full English / Romanian (\`EN\` / \`RO\`) toggle and Dark / Light themes
 
           ### Optional Local AI Assistant
-          ChimSim supports optional in-process **Qwen2.5-0.5B-Instruct** (\`Q4_K_M\`, ~469 MB, Apache-2.0), downloaded on demand from Hugging Face and cached locally — no Python or Ollama required — as well as custom offline \`.gguf\` models.
+          ChimSim supports optional in-process **Qwen2.5-0.5B-Instruct** (\`Q4_K_M\`, ~469 MB, Apache-2.0) powered by \`llama.cpp\` (English mode only) — automatically accelerated via **Vulkan** on Linux/Windows GPUs and **Metal** on macOS (preferring \`ggml\` accelerator/NPU, then discrete GPU, then integrated GPU, with CPU fallback). Downloaded once on demand from Hugging Face and cached locally, or point to any custom offline \`.gguf\` model.
 
-          ### Assets
+          ### Assets (\`-ai\` with GPU-accelerated \`llama.cpp\`, \`-no-ai\` lightweight pure-Rust build)
           - **Linux (\`x86_64\` / \`aarch64\`)**:
-            - AppImage: \`ChimSim-${TAG}-linux-x86_64.AppImage\`, \`ChimSim-${TAG}-linux-aarch64.AppImage\`
-            - Debian / Ubuntu / Mint / Pop!\_OS: \`chimsim_${VERSION}_amd64.deb\`, \`chimsim_${VERSION}_arm64.deb\`
-            - Fedora / RHEL / openSUSE: \`chimsim-${VERSION}-1.x86_64.rpm\`, \`chimsim-${VERSION}-1.aarch64.rpm\`
-            - Arch / CachyOS / Manjaro / EndeavourOS: \`chimsim-${VERSION}-1-x86_64.pkg.tar.zst\`, \`chimsim-${VERSION}-1-aarch64.pkg.tar.zst\`
-            - Generic tarball (with \`install.sh\`): \`ChimSim-${TAG}-linux-x86_64.tar.gz\`, \`ChimSim-${TAG}-linux-aarch64.tar.gz\`
-          - **Windows (\`x86_64\`)**: \`ChimSim-${TAG}-windows-x86_64-setup.exe\`, \`ChimSim-${TAG}-windows-x86_64.zip\`
-          - **macOS**: \`ChimSim-${TAG}-macos-arm64.dmg\` (Apple Silicon), \`ChimSim-${TAG}-macos-x86_64.dmg\` (Intel)
+            - AppImage: \`ChimSim-${TAG}-linux-{x86_64,aarch64}-{ai,no-ai}.AppImage\`
+            - Debian / Ubuntu / Mint / Pop!\_OS: \`chimsim_${VERSION}_{amd64,arm64}-{ai,no-ai}.deb\`
+            - Fedora / RHEL / openSUSE: \`chimsim-${VERSION}-1.{x86_64,aarch64}-{ai,no-ai}.rpm\`
+            - Arch / CachyOS / Manjaro / EndeavourOS: \`chimsim-${VERSION}-1-{x86_64,aarch64}-{ai,no-ai}.pkg.tar.zst\`
+            - Generic tarball (with \`install.sh\`): \`ChimSim-${TAG}-linux-{x86_64,aarch64}-{ai,no-ai}.tar.gz\`
+          - **Windows (\`x86_64\`)**: \`ChimSim-${TAG}-windows-x86_64-{ai,no-ai}-setup.exe\`, \`ChimSim-${TAG}-windows-x86_64-{ai,no-ai}.zip\`
+          - **macOS**: \`ChimSim-${TAG}-macos-{arm64,x86_64}-{ai,no-ai}.dmg\`
           - **Checksums**: \`SHA256SUMS.txt\`
 
           ### Notes
