@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.3.2)'
+        description: 'Release tag (e.g. v0.3.3)'
         required: true
-        default: 'v0.3.2'
+        default: 'v0.3.3'
         type: string
 
 permissions:
@@ -848,7 +848,8 @@ jobs:
           - Mix Reactants and Custom Equation modes with limiting reagent, stoichiometry, ideal gas law, Hess's law \`ΔH°\` / \`ΔG°\`, and estimated aqueous \`ΔT\` & \`pH\`
           - 2D stoichiometry bar chart and reaction energy profile
           - Interactive 118-element Periodic Table with 9 heatmap modes and dockable compact picker
-          - 1,220 substances and stock solutions, plus 330 uniquely balanced curated reactions
+          - 1,220 built-in substances and stock solutions, plus 330 uniquely balanced curated reactions
+          - **PostgreSQL Community Library**: bottom-bar button on desktop downloads **+11,000 extra solutions, buffers, hydrates & salts** on demand (auto-loaded in the Web edition), and lets users create and publish custom solutions/substances directly to PostgreSQL
           - 4 utility tools: Molar Mass & composition bar, Solution Prep, \`C1·V1 = C2·V2\` Dilution, and Empirical/Molecular Formula
           - Full English / Romanian (\`EN\` / \`RO\`) toggle and Dark / Light themes
 

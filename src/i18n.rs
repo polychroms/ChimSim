@@ -260,24 +260,42 @@ impl Lang {
         }
     }
 
-    pub fn substance_name(self, s: &Substance) -> &'static str {
+    pub fn substance_name<'a>(self, s: &'a Substance) -> &'a str {
         match self {
-            Self::En => s.name,
-            Self::Ro => substance_ro_raw(s.id).map(|t| t.0).unwrap_or(s.name),
+            Self::En => &s.name,
+            Self::Ro => {
+                if s.is_community {
+                    &s.name
+                } else {
+                    substance_ro_raw(&s.id).map(|t| t.0).unwrap_or(&s.name)
+                }
+            }
         }
     }
 
-    pub fn substance_aliases(self, s: &Substance) -> &'static str {
+    pub fn substance_aliases<'a>(self, s: &'a Substance) -> &'a str {
         match self {
-            Self::En => s.aliases,
-            Self::Ro => substance_ro_raw(s.id).map(|t| t.1).unwrap_or(s.aliases),
+            Self::En => &s.aliases,
+            Self::Ro => {
+                if s.is_community {
+                    &s.aliases
+                } else {
+                    substance_ro_raw(&s.id).map(|t| t.1).unwrap_or(&s.aliases)
+                }
+            }
         }
     }
 
-    pub fn substance_notes(self, s: &Substance) -> &'static str {
+    pub fn substance_notes<'a>(self, s: &'a Substance) -> &'a str {
         match self {
-            Self::En => s.notes,
-            Self::Ro => substance_ro_raw(s.id).map(|t| t.2).unwrap_or(s.notes),
+            Self::En => &s.notes,
+            Self::Ro => {
+                if s.is_community {
+                    &s.notes
+                } else {
+                    substance_ro_raw(&s.id).map(|t| t.2).unwrap_or(&s.notes)
+                }
+            }
         }
     }
 
@@ -602,9 +620,9 @@ mod tests {
         }
         assert_eq!(total_entries, map.len(), "duplicate substance ID in ro_sub_*.rs");
         assert_eq!(map.len(), all.len(), "substance translation count mismatch");
-        for s in all {
+        for s in all.iter() {
             let (name, _, _) = map
-                .get(s.id)
+                .get(s.id.as_ref())
                 .unwrap_or_else(|| panic!("missing Romanian translation for substance '{}'", s.id));
             assert!(!name.trim().is_empty(), "empty Romanian name for '{}'", s.id);
         }

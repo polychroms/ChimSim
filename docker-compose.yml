@@ -1,0 +1,55 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: chimsim-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: chimsim
+      POSTGRES_USER: chimsim
+      POSTGRES_PASSWORD: ${CHIMSIM_PG_PASSWORD:-chimsim_pg_local}
+    volumes:
+      - chimsim_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chimsim -d chimsim"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - chimsim_net
+
+  api:
+    build: ./server
+    container_name: chimsim-api
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://chimsim:${CHIMSIM_PG_PASSWORD:-chimsim_pg_local}@db:5432/chimsim
+    networks:
+      - chimsim_net
+
+  web:
+    image: ghcr.io/polychroms/chimsim:latest
+    container_name: chimsim-web
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "8091:80"
+    environment:
+      AI_UPSTREAM: http://localai:8080
+      AI_MODEL: qwen2.5-0.5b-instruct-q4_k_m.gguf
+      DB_API_UPSTREAM: http://chimsim-api:8000
+    networks:
+      - chimsim_net
+      - localai_default
+
+volumes:
+  chimsim_pgdata:
+
+networks:
+  chimsim_net:
+    name: chimsim_net
+  localai_default:
+    external: true

@@ -1,4 +1,5 @@
 pub mod app;
+pub mod community;
 pub mod elements;
 pub mod engine;
 pub mod i18n;

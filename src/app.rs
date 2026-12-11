@@ -225,6 +225,13 @@ pub struct ChimSimApp {
     show_ai_settings: bool,
     custom_gguf_buf: String,
 
+    community: crate::community::CommunityManager,
+    show_community_win: bool,
+    show_creator_win: bool,
+    pending_community_sync: bool,
+    server_url_buf: String,
+    draft: SubstanceDraft,
+
     now_secs: f64,
     toast: Option<(String, f64)>,
 }
@@ -235,6 +242,9 @@ impl ChimSimApp {
         let pal = Palette::dark();
         pal.apply(&cc.egui_ctx);
 
+        let community = crate::community::CommunityManager::new();
+        let server_url_buf = community.server_url.clone();
+
         let hcl_id = substances::all()
             .iter()
             .find(|s| {
@@ -242,10 +252,10 @@ impl ChimSimApp {
                     && s.phase == Phase::Aqueous
                     && s.molarity.is_some_and(|m| (m - 2.0).abs() < 0.05)
             })
-            .map(|s| s.id.to_owned());
+            .map(|s| s.id.to_string());
 
         let caco3_id =
-            substances::best_by_formula("CaCO3", Some(Phase::Solid)).map(|s| s.id.to_owned());
+            substances::best_by_formula("CaCO3", Some(Phase::Solid)).map(|s| s.id.to_string());
 
         let inputs = vec![
             ReactantInput {
@@ -331,6 +341,13 @@ impl ChimSimApp {
             show_ai_panel: false,
             show_ai_settings: false,
             custom_gguf_buf: String::new(),
+
+            community,
+            show_community_win: false,
+            show_creator_win: false,
+            pending_community_sync: false,
+            server_url_buf,
+            draft: SubstanceDraft::default(),
 
             now_secs: 0.0,
             toast: None,
@@ -515,9 +532,10 @@ impl ChimSimApp {
                 let phase = parsed.phase.unwrap_or_else(|| infer_phase(&parsed.canonical));
                 let lookup = substances::best_by_formula(&parsed.canonical, Some(phase));
                 let label = lookup
-                    .map(|s| s.name.to_owned())
+                    .as_ref()
+                    .map(|s| s.name.to_string())
                     .unwrap_or_else(|| parsed.canonical.clone());
-                let substance_id = lookup.map(|s| s.id.to_owned());
+                let substance_id = lookup.map(|s| s.id.to_string());
                 let molarity = if phase == Phase::Aqueous && !is_ionic(&parsed.canonical) {
                     Some(1.0)
                 } else {
@@ -727,7 +745,565 @@ impl ChimSimApp {
                     self.set_toast(format!("{} {sym}", self.lang.pick("Inserted", "Inserat")));
                 }
             },
+            PickerAction::OpenCommunity => {
+                if !cfg!(target_arch = "wasm32")
+                    && substances::community_count() == 0
+                    && !self.community.is_busy()
+                {
+                    self.pending_community_sync = true;
+                }
+                self.show_community_win = true;
+            }
+            PickerAction::OpenCreator => {
+                self.show_creator_win = true;
+            }
         }
+    }
+
+    fn draw_community_window(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let lang = self.lang;
+        let mut open = self.show_community_win;
+        let busy = self.community.is_busy();
+        let builtin = substances::builtin_count();
+        let db_count = substances::community_count();
+        let (srv_total, srv_user) = self.community.server_counts();
+
+        egui::Window::new(lang.pick(
+            "PostgreSQL Solution & Substance Library",
+            "Bibliotecă PostgreSQL Soluții și Substanțe",
+        ))
+        .id(egui::Id::new("community_db_window"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(500.0)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new(if cfg!(target_arch = "wasm32") {
+                    lang.pick(
+                        "Web edition automatically loads +10,000 community solutions & substances from PostgreSQL at startup.",
+                        "Versiunea web încarcă automat +10.000 soluții și substanțe din PostgreSQL la pornire.",
+                    )
+                } else {
+                    lang.pick(
+                        "Download +10,000 extra aqueous solutions, buffers, hydrates, salts and custom user formulas from PostgreSQL (cached offline after first sync).",
+                        "Descarcă +10.000 soluții apoase, soluții tampon, hidrați, săruri și formule personalizate din PostgreSQL (salvate local după prima sincronizare).",
+                    )
+                })
+                .size(11.5)
+                .color(pal.muted),
+            );
+            ui.add_space(6.0);
+
+            egui::Frame {
+                fill: pal.panel_alt,
+                stroke: Stroke::new(1.0_f32, pal.border),
+                corner_radius: CornerRadius::same(4),
+                inner_margin: Margin::same(8),
+                ..Default::default()
+            }
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {builtin}",
+                            lang.pick("Built-in", "Încorporate")
+                        ))
+                        .size(11.5)
+                        .color(pal.text),
+                    );
+                    ui.label(
+                        RichText::new(format!("PostgreSQL DB: +{db_count}"))
+                            .size(11.5)
+                            .color(if db_count > 0 { pal.ok } else { pal.muted }),
+                    );
+                    if let Some(total) = srv_total {
+                        let user_n = srv_user.unwrap_or(0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {total} ({user_n} {})",
+                                lang.pick("Server", "Server"),
+                                lang.pick("custom", "create")
+                            ))
+                            .size(11.5)
+                            .color(pal.accent),
+                        );
+                    }
+                });
+
+                let status_line = match self.community.status() {
+                    crate::community::CommunityStatus::Idle => (
+                        lang.pick("Status: Ready", "Stare: Pregătit").to_owned(),
+                        pal.muted,
+                    ),
+                    crate::community::CommunityStatus::Syncing => (
+                        lang.pick(
+                            "Status: Downloading catalog from PostgreSQL...",
+                            "Stare: Se descarcă catalogul din PostgreSQL...",
+                        )
+                        .to_owned(),
+                        pal.accent,
+                    ),
+                    crate::community::CommunityStatus::Publishing => (
+                        lang.pick(
+                            "Status: Saving custom substance to PostgreSQL...",
+                            "Stare: Se salvează substanța în PostgreSQL...",
+                        )
+                        .to_owned(),
+                        pal.accent,
+                    ),
+                    crate::community::CommunityStatus::Error(err) => (err.clone(), pal.danger),
+                };
+                ui.add_space(3.0);
+                ui.label(RichText::new(status_line.0).size(11.2).color(status_line.1));
+            });
+
+            if !cfg!(target_arch = "wasm32") {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(lang.pick("Server URL:", "URL Server:"))
+                            .size(11.3)
+                            .color(pal.muted),
+                    );
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.server_url_buf)
+                            .font(FontId::new(11.2, FontFamily::Monospace))
+                            .desired_width((ui.available_width() - 95.0).max(180.0)),
+                    );
+                    if edit.changed() {
+                        self.community.server_url = self.server_url_buf.trim().to_owned();
+                    }
+                    if ui
+                        .add(flat_button(
+                            lang.pick("Reset", "Implicit"),
+                            pal.muted,
+                            pal.panel_alt,
+                            pal.border,
+                        ))
+                        .clicked()
+                    {
+                        self.server_url_buf =
+                            crate::community::DEFAULT_NATIVE_SERVER_URL.to_owned();
+                        self.community.server_url = self.server_url_buf.clone();
+                    }
+                });
+                if let Some(cache) = self.community.cache_path() {
+                    ui.label(
+                        RichText::new(format!("Cache: {}", cache.display()))
+                            .size(10.2)
+                            .family(FontFamily::Monospace)
+                            .color(pal.muted),
+                    );
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let dl_label = if db_count == 0 {
+                    lang.pick("Download +10,000 Solutions", "Descarcă +10.000 Soluții")
+                } else {
+                    lang.pick("Sync from PostgreSQL", "Sincronizează PostgreSQL")
+                };
+                if ui
+                    .add_enabled(
+                        !busy,
+                        flat_button(dl_label, pal.text, pal.accent_soft, pal.accent),
+                    )
+                    .clicked()
+                {
+                    self.community.sync_catalog(ctx);
+                }
+
+                if ui
+                    .add(flat_button(
+                        lang.pick("+ Create Solution / Substance", "+ Creează Soluție / Substanță"),
+                        pal.ok,
+                        pal.panel_alt,
+                        pal.ok,
+                    ))
+                    .clicked()
+                {
+                    self.show_creator_win = true;
+                }
+
+                if !cfg!(target_arch = "wasm32") && db_count > 0 && !busy {
+                    if ui
+                        .add(flat_button(
+                            lang.pick("Clear cache", "Șterge cache"),
+                            pal.danger,
+                            pal.panel_alt,
+                            pal.border,
+                        ))
+                        .clicked()
+                    {
+                        self.community.clear_local();
+                        self.recompute();
+                    }
+                }
+            });
+        });
+
+        self.show_community_win = open;
+    }
+
+    fn draw_creator_window(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let lang = self.lang;
+        let mut open = self.show_creator_win;
+        let busy = self.community.is_busy();
+
+        egui::Window::new(lang.pick(
+            "Create Solution or Substance (PostgreSQL)",
+            "Creează Soluție sau Substanță (PostgreSQL)",
+        ))
+        .id(egui::Id::new("community_creator_window"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(520.0)
+        .show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.label(
+                    RichText::new(lang.pick("Presets:", "Șabloane:"))
+                        .size(11.3)
+                        .color(pal.muted),
+                );
+                if ui
+                    .add(flat_button(
+                        lang.pick("1 M Aqueous Solution", "Soluție apoasă 1 M"),
+                        pal.text,
+                        pal.panel_alt,
+                        pal.border,
+                    ))
+                    .clicked()
+                {
+                    self.draft.apply_preset_solution();
+                }
+                if ui
+                    .add(flat_button(
+                        lang.pick("Buffer Solution", "Soluție tampon"),
+                        pal.text,
+                        pal.panel_alt,
+                        pal.border,
+                    ))
+                    .clicked()
+                {
+                    self.draft.apply_preset_buffer();
+                }
+                if ui
+                    .add(flat_button(
+                        lang.pick("Solid Salt / Hydrate", "Sare solidă / Hidrat"),
+                        pal.text,
+                        pal.panel_alt,
+                        pal.border,
+                    ))
+                    .clicked()
+                {
+                    self.draft.apply_preset_solid();
+                }
+            });
+
+            ui.separator();
+
+            egui::Grid::new("creator_form_grid")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new(lang.pick("Name*", "Nume*")).size(11.5).color(pal.text));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.draft.name)
+                            .hint_text(lang.pick(
+                                "e.g. 0.50 M Citric Acid Buffer",
+                                "ex. Soluție tampon Acid Citric 0.50 M",
+                            ))
+                            .desired_width(320.0),
+                    );
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(lang.pick("Formula*", "Formulă*"))
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.formula)
+                                .font(FontId::new(12.0, FontFamily::Monospace))
+                                .hint_text("H3C6H5O7, CuSO4.5H2O, Fe(CN)6^4-")
+                                .desired_width(320.0),
+                        );
+                        if !self.draft.formula.trim().is_empty() {
+                            match engine::parse_formula(self.draft.formula.trim()) {
+                                Ok(parsed) => {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}: {} | M = {:.3} g/mol",
+                                            lang.pick("Valid", "Validă"),
+                                            parsed.canonical,
+                                            parsed.molar_mass
+                                        ))
+                                        .size(10.8)
+                                        .color(pal.ok),
+                                    );
+                                }
+                                Err(err) => {
+                                    ui.label(RichText::new(err).size(10.8).color(pal.danger));
+                                }
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(lang.pick("Category & Phase", "Categorie și stare"))
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("creator_cat_combo")
+                            .selected_text(lang.substance_cat(self.draft.category))
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                for &cat in crate::types::SubstanceCategory::ALL {
+                                    ui.selectable_value(
+                                        &mut self.draft.category,
+                                        cat,
+                                        lang.substance_cat(cat),
+                                    );
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("creator_phase_combo")
+                            .selected_text(lang.phase(self.draft.phase))
+                            .width(135.0)
+                            .show_ui(ui, |ui| {
+                                for &ph in &[
+                                    Phase::Aqueous,
+                                    Phase::Solid,
+                                    Phase::Liquid,
+                                    Phase::Gas,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.draft.phase,
+                                        ph,
+                                        lang.phase(ph),
+                                    );
+                                }
+                            });
+                    });
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(lang.pick("Molarity / Density", "Molaritate / Densitate"))
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.molarity)
+                                .hint_text(lang.pick("mol/L (optional)", "mol/L (opț.)"))
+                                .desired_width(145.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.density)
+                                .hint_text(lang.pick("g/mL (optional)", "g/mL (opț.)"))
+                                .desired_width(145.0),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(lang.pick("Acid / Base & Value", "Acid / Bază și val."))
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                    ui.horizontal(|ui| {
+                        let kinds = DRAFT_ACID_BASE_KINDS;
+                        let sel_preview = crate::types::AcidBase::from_wire(
+                            kinds[self.draft.acid_base_idx.min(kinds.len() - 1)].0,
+                            parse_opt_f64(&self.draft.acid_base_val).ok().flatten(),
+                        );
+                        egui::ComboBox::from_id_salt("creator_ab_combo")
+                            .selected_text(lang.acid_base(sel_preview))
+                            .width(205.0)
+                            .show_ui(ui, |ui| {
+                                for (idx, (wire, _default_val)) in kinds.iter().enumerate() {
+                                    let label = lang.acid_base(crate::types::AcidBase::from_wire(
+                                        wire, None,
+                                    ));
+                                    if ui
+                                        .selectable_value(&mut self.draft.acid_base_idx, idx, label)
+                                        .clicked()
+                                        && self.draft.acid_base_val.trim().is_empty()
+                                    {
+                                        if let Some(dv) = kinds[idx].1 {
+                                            self.draft.acid_base_val = format!("{dv}");
+                                        }
+                                    }
+                                }
+                            });
+                        let needs_val = !matches!(self.draft.acid_base_idx, 0 | 5);
+                        if needs_val {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.draft.acid_base_val)
+                                    .hint_text("pKa/pKb/pH/n")
+                                    .desired_width(95.0),
+                            );
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(lang.pick("Solubility", "Solubilitate"))
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                    egui::ComboBox::from_id_salt("creator_sol_combo")
+                        .selected_text(lang.solubility(self.draft.solubility))
+                        .width(205.0)
+                        .show_ui(ui, |ui| {
+                            for &sol in crate::types::Solubility::ALL {
+                                ui.selectable_value(
+                                    &mut self.draft.solubility,
+                                    sol,
+                                    lang.solubility(sol),
+                                );
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new("ΔH°f / S°")
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.dhf)
+                                .hint_text("ΔH°f kJ/mol")
+                                .desired_width(145.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.entropy)
+                                .hint_text("S° J/(mol·K)")
+                                .desired_width(145.0),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(lang.pick("m.p. / b.p. (°C)", "t.t. / t.f. (°C)"))
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.melting)
+                                .hint_text("m.p. °C")
+                                .desired_width(145.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.boiling)
+                                .hint_text("b.p. °C")
+                                .desired_width(145.0),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(lang.pick("Aliases / Author", "Sinonime / Autor"))
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.aliases)
+                                .hint_text(lang.pick("Aliases (optional)", "Sinonime (opț.)"))
+                                .desired_width(185.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.author)
+                                .hint_text(lang.pick("Author / Lab", "Autor / Lab"))
+                                .desired_width(125.0),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(lang.pick("Hazards / Notes", "Pericole / Note"))
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.hazards)
+                                .hint_text(lang.pick("Hazards (optional)", "Pericole (opț.)"))
+                                .desired_width(320.0),
+                        );
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.draft.notes)
+                                .hint_text(lang.pick(
+                                    "Preparation notes, pH range, applications...",
+                                    "Note de preparare, domeniu pH, aplicații...",
+                                ))
+                                .desired_rows(2)
+                                .desired_width(320.0),
+                        );
+                    });
+                    ui.end_row();
+                });
+
+            ui.add_space(6.0);
+            let parsed_ok = !self.draft.formula.trim().is_empty()
+                && engine::parse_formula(self.draft.formula.trim()).is_ok();
+            let validation = self.draft.build_payload(parsed_ok);
+
+            if let Err(err) = &validation {
+                ui.label(RichText::new(lang.pick(err.0, err.1)).size(11.0).color(pal.warn));
+            }
+            if let crate::community::CommunityStatus::Error(err) = self.community.status() {
+                ui.label(RichText::new(err).size(11.0).color(pal.danger));
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let save_label = if matches!(
+                    self.community.status(),
+                    crate::community::CommunityStatus::Publishing
+                ) {
+                    lang.pick("Saving to PostgreSQL...", "Se salvează în PostgreSQL...")
+                } else {
+                    lang.pick("Save to PostgreSQL", "Salvează în PostgreSQL")
+                };
+                if ui
+                    .add_enabled(
+                        !busy && validation.is_ok(),
+                        flat_button(save_label, pal.text, pal.accent_soft, pal.accent),
+                    )
+                    .clicked()
+                {
+                    if let Ok(payload) = validation {
+                        self.community.create_substance(payload, ctx);
+                    }
+                }
+                if ui
+                    .add(flat_button(
+                        lang.pick("Clear form", "Resetează"),
+                        pal.muted,
+                        pal.panel_alt,
+                        pal.border,
+                    ))
+                    .clicked()
+                {
+                    self.draft = SubstanceDraft::default();
+                }
+            });
+        });
+
+        self.show_creator_win = open;
     }
 
     fn seed_custom_from_mix(&mut self) {
@@ -1090,33 +1666,170 @@ impl ChimSimApp {
         };
 
         let resp = egui::TopBottomPanel::bottom("status_bar")
-            .exact_height(22.0)
+            .exact_height(28.0)
             .frame(frame)
             .show(ctx, |ui| {
+                let mut do_sync = false;
+                let mut toggle_community = false;
+                let mut toggle_creator = false;
                 ui.horizontal_centered(|ui| {
                     let lang = self.lang;
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {}  |  {} {}  |  {} {}  |  {:.1} °C, {:.2} atm",
+                    let builtin = substances::builtin_count();
+                    let db_count = substances::community_count();
+                    let total_subs = builtin + db_count;
+                    let summary = if db_count > 0 {
+                        format!(
+                            "{} {} · {total_subs} (+{db_count} DB) · {} {} · {:.1} °C",
                             elements::ELEMENTS.len(),
-                            lang.pick("elements", "elemente"),
-                            substances::all().len(),
-                            lang.pick("substances & solutions", "substanțe și soluții"),
+                            lang.pick("elem", "elem"),
                             reactions::REACTIONS.len(),
-                            lang.pick("reactions", "reacții"),
+                            lang.pick("rxn", "reacții"),
                             self.temp_c,
-                            self.pressure_atm
-                        ))
-                        .size(10.8)
-                        .family(FontFamily::Monospace)
-                        .color(pal.muted),
+                        )
+                    } else {
+                        format!(
+                            "{} {} · {total_subs} {} · {} {} · {:.1} °C",
+                            elements::ELEMENTS.len(),
+                            lang.pick("elem", "elem"),
+                            lang.pick("subst", "subst"),
+                            reactions::REACTIONS.len(),
+                            lang.pick("rxn", "reacții"),
+                            self.temp_c,
+                        )
+                    };
+                    ui.label(
+                        RichText::new(summary)
+                            .size(10.8)
+                            .family(FontFamily::Monospace)
+                            .color(pal.muted),
                     );
+                    ui.separator();
+
+                    let busy = self.community.is_busy();
+                    let (_, user_count) = self.community.server_counts();
+
+                    if busy {
+                        let status_msg = match self.community.status() {
+                            crate::community::CommunityStatus::Syncing => lang.pick(
+                                "Downloading +10,000 solutions...",
+                                "Se descarcă +10.000 soluții...",
+                            ),
+                            crate::community::CommunityStatus::Publishing => lang.pick(
+                                "Saving to PostgreSQL...",
+                                "Se salvează în PostgreSQL...",
+                            ),
+                            _ => "",
+                        };
+                        ui.label(RichText::new(status_msg).size(10.9).color(pal.accent));
+                    } else if cfg!(target_arch = "wasm32") {
+                        if matches!(
+                            self.community.status(),
+                            crate::community::CommunityStatus::Error(_)
+                        ) {
+                            if ui
+                                .add(flat_button(
+                                    lang.pick("DB: Retry", "DB: Reîncearcă"),
+                                    pal.warn,
+                                    pal.panel_alt,
+                                    pal.warn,
+                                ))
+                                .clicked()
+                            {
+                                do_sync = true;
+                            }
+                        } else {
+                            let badge_txt = match user_count.filter(|u| *u > 0) {
+                                Some(u) => format!("DB: {db_count} online (+{u} custom)"),
+                                None => format!("DB: {db_count} online"),
+                            };
+                            if ui
+                                .add(flat_button(
+                                    &badge_txt,
+                                    pal.ok,
+                                    pal.panel_alt,
+                                    pal.border,
+                                ))
+                                .clicked()
+                            {
+                                toggle_community = true;
+                            }
+                        }
+                    } else if db_count == 0 {
+                        if ui
+                            .add(flat_button(
+                                lang.pick(
+                                    "+ Download +10,000 Solutions",
+                                    "+ Descarcă +10.000 Soluții",
+                                ),
+                                pal.text,
+                                pal.accent_soft,
+                                pal.accent,
+                            ))
+                            .clicked()
+                        {
+                            do_sync = true;
+                        }
+                        if ui
+                            .add(flat_button("DB", pal.muted, pal.panel_alt, pal.border))
+                            .on_hover_text(lang.pick(
+                                "PostgreSQL server settings",
+                                "Setări server PostgreSQL",
+                            ))
+                            .clicked()
+                        {
+                            toggle_community = true;
+                        }
+                    } else {
+                        let db_txt = match user_count.filter(|u| *u > 0) {
+                            Some(u) => format!("DB: +{db_count} (+{u} custom)"),
+                            None => format!("DB: +{db_count}"),
+                        };
+                        if ui
+                            .add(flat_button(&db_txt, pal.ok, pal.panel_alt, pal.border))
+                            .clicked()
+                        {
+                            toggle_community = true;
+                        }
+                        if ui
+                            .add(flat_button(
+                                lang.pick("Sync", "Sincr."),
+                                pal.muted,
+                                pal.panel_alt,
+                                pal.border,
+                            ))
+                            .clicked()
+                        {
+                            do_sync = true;
+                        }
+                    }
+
+                    if ui
+                        .add(flat_button(
+                            lang.pick("+ New Solution / Substance", "+ Soluție / Substanță"),
+                            if self.show_creator_win { pal.accent } else { pal.text },
+                            if self.show_creator_win { pal.accent_soft } else { pal.panel_alt },
+                            if self.show_creator_win { pal.accent } else { pal.border },
+                        ))
+                        .clicked()
+                    {
+                        toggle_creator = true;
+                    }
+
                     if let Some((msg, _)) = &self.toast {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new(msg).size(11.0).color(pal.accent));
                         });
                     }
                 });
+                if do_sync {
+                    self.community.sync_catalog(ctx);
+                }
+                if toggle_community {
+                    self.show_community_win = !self.show_community_win;
+                }
+                if toggle_creator {
+                    self.show_creator_win = !self.show_creator_win;
+                }
             });
 
         let r = resp.response.rect;
@@ -1461,7 +2174,8 @@ impl ChimSimApp {
             let phase = infer_phase(&formula);
             let lookup = substances::best_by_formula(&formula, Some(phase));
             let label = lookup
-                .map(|s| s.name.to_owned())
+                .as_ref()
+                .map(|s| s.name.to_string())
                 .unwrap_or_else(|| formula.clone());
             let molarity = if phase == Phase::Aqueous && !is_ionic(&formula) {
                 Some(1.0)
@@ -1471,7 +2185,7 @@ impl ChimSimApp {
             self.handle_picker_action(PickerAction::AddReactant {
                 formula,
                 label,
-                substance_id: lookup.map(|s| s.id.to_owned()),
+                substance_id: lookup.map(|s| s.id.to_string()),
                 phase,
                 molarity,
             });
@@ -3713,6 +4427,37 @@ impl eframe::App for ChimSimApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.now_secs = ctx.input(|i| i.time);
         self.llm.poll();
+        self.community.ensure_started(ctx);
+        if self.pending_community_sync {
+            self.pending_community_sync = false;
+            self.community.sync_catalog(ctx);
+        }
+        for notice in self.community.poll() {
+            match notice {
+                crate::community::CommunityNotice::Synced { loaded } => {
+                    self.recompute();
+                    let msg = match self.lang {
+                        Lang::En => format!("Loaded {loaded} community solutions & substances from PostgreSQL"),
+                        Lang::Ro => format!("Încărcate {loaded} soluții și substanțe din PostgreSQL"),
+                    };
+                    self.set_toast(msg);
+                }
+                crate::community::CommunityNotice::Created { id, name } => {
+                    self.show_creator_win = false;
+                    self.library.select_by_id(&id);
+                    self.tab = Tab::Library;
+                    self.recompute();
+                    let msg = match self.lang {
+                        Lang::En => format!("Saved to PostgreSQL: {name}"),
+                        Lang::Ro => format!("Salvat în PostgreSQL: {name}"),
+                    };
+                    self.set_toast(msg);
+                }
+                crate::community::CommunityNotice::Error(err) => {
+                    self.set_toast(format!("DB: {err}"));
+                }
+            }
+        }
         let pal = self.palette();
         if self.applied_dark_mode != Some(self.dark_mode)
             || ctx.style().visuals.panel_fill != pal.bg
@@ -3808,6 +4553,13 @@ impl eframe::App for ChimSimApp {
 
         if let Some(action) = pending_action {
             self.handle_picker_action(action);
+        }
+
+        if self.show_community_win {
+            self.draw_community_window(ctx, &pal);
+        }
+        if self.show_creator_win {
+            self.draw_creator_window(ctx, &pal);
         }
     }
 }
@@ -4298,14 +5050,14 @@ fn localized_reactant_label(inp: &ReactantInput, canon: &str, lang: Lang) -> Str
         .as_deref()
         .and_then(substances::by_id)
     {
-        return lang.substance_name(sub).to_owned();
+        return lang.substance_name(&sub).to_owned();
     }
     if let Some(el) = elements::by_symbol(canon) {
         return lang.element_name(el).to_owned();
     }
     if let Some(sub) = substances::best_by_formula(canon, Some(inp.phase)) {
         if !inp.label.ends_with("(prep)") {
-            return lang.substance_name(sub).to_owned();
+            return lang.substance_name(&sub).to_owned();
         }
     }
     if lang == Lang::Ro {
@@ -4352,10 +5104,11 @@ fn default_reactant_input(
 
     let resolved_label = label.unwrap_or_else(|| {
         lookup
-            .map(|s| s.name.to_owned())
+            .as_ref()
+            .map(|s| s.name.to_string())
             .unwrap_or_else(|| canon.clone())
     });
-    let resolved_id = substance_id.or_else(|| lookup.map(|s| s.id.to_owned()));
+    let resolved_id = substance_id.or_else(|| lookup.as_ref().map(|s| s.id.to_string()));
 
     if is_ionic(&canon) {
         return ReactantInput {
@@ -4470,7 +5223,7 @@ fn preview_moles(inp: &ReactantInput, temp_c: f64, pressure_atm: f64) -> Option<
                 .as_deref()
                 .and_then(substances::by_id)
                 .or_else(|| substances::best_by_formula(&parsed.canonical, Some(inp.phase)));
-            if let Some(m) = inp.molarity.or_else(|| sub.and_then(|s| s.molarity)) {
+            if let Some(m) = inp.molarity.or_else(|| sub.as_ref().and_then(|s| s.molarity)) {
                 Some(m * vol_l)
             } else if inp.phase == Phase::Gas {
                 let t_k = (temp_c + 273.15).max(1.0);
@@ -4657,5 +5410,168 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         format!("{prefix}…")
     } else {
         collected
+    }
+}
+
+const DRAFT_ACID_BASE_KINDS: [(&str, Option<f64>); 7] = [
+    ("Neutral", None),
+    ("StrongAcid", Some(1.0)),
+    ("WeakAcid", Some(4.76)),
+    ("StrongBase", Some(1.0)),
+    ("WeakBase", Some(4.75)),
+    ("Amphoteric", None),
+    ("Buffer", Some(7.0)),
+];
+
+struct SubstanceDraft {
+    name: String,
+    formula: String,
+    aliases: String,
+    category: crate::types::SubstanceCategory,
+    phase: Phase,
+    molarity: String,
+    density: String,
+    dhf: String,
+    entropy: String,
+    acid_base_idx: usize,
+    acid_base_val: String,
+    solubility: crate::types::Solubility,
+    melting: String,
+    boiling: String,
+    hazards: String,
+    notes: String,
+    author: String,
+}
+
+impl Default for SubstanceDraft {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            formula: String::new(),
+            aliases: String::new(),
+            category: crate::types::SubstanceCategory::Solution,
+            phase: Phase::Aqueous,
+            molarity: "1.0".to_owned(),
+            density: String::new(),
+            dhf: String::new(),
+            entropy: String::new(),
+            acid_base_idx: 0,
+            acid_base_val: String::new(),
+            solubility: crate::types::Solubility::Soluble,
+            melting: String::new(),
+            boiling: String::new(),
+            hazards: String::new(),
+            notes: String::new(),
+            author: String::new(),
+        }
+    }
+}
+
+impl SubstanceDraft {
+    fn apply_preset_solution(&mut self) {
+        self.category = crate::types::SubstanceCategory::Solution;
+        self.phase = Phase::Aqueous;
+        self.molarity = "1.0".to_owned();
+        self.density = "1.04".to_owned();
+        self.solubility = crate::types::Solubility::Soluble;
+    }
+
+    fn apply_preset_buffer(&mut self) {
+        self.category = crate::types::SubstanceCategory::Buffer;
+        self.phase = Phase::Aqueous;
+        self.molarity = "0.5".to_owned();
+        self.density = "1.02".to_owned();
+        self.acid_base_idx = 6;
+        self.acid_base_val = "7.00".to_owned();
+        self.solubility = crate::types::Solubility::Soluble;
+    }
+
+    fn apply_preset_solid(&mut self) {
+        self.category = crate::types::SubstanceCategory::Salt;
+        self.phase = Phase::Solid;
+        self.molarity.clear();
+        self.acid_base_idx = 0;
+        self.acid_base_val.clear();
+        self.solubility = crate::types::Solubility::Soluble;
+    }
+
+    fn build_payload(
+        &self,
+        formula_valid: bool,
+    ) -> Result<crate::community::CreateSubstancePayload, (&'static str, &'static str)> {
+        let name = self.name.trim();
+        let formula = self.formula.trim();
+        if name.is_empty() {
+            return Err(("Enter a name.", "Introdu un nume."));
+        }
+        if formula.is_empty() || !formula_valid {
+            return Err(("Enter a valid chemical formula.", "Introdu o formulă chimică validă."));
+        }
+        let molarity = parse_opt_f64(&self.molarity)
+            .map_err(|_| ("Molarity must be a valid number.", "Molaritatea trebuie să fie un număr."))?
+            .filter(|v| *v > 0.0);
+        if !self.molarity.trim().is_empty() && molarity.is_none() {
+            return Err(("Molarity must be > 0.", "Molaritatea trebuie să fie > 0."));
+        }
+        let density = parse_opt_f64(&self.density)
+            .map_err(|_| ("Density must be a valid number.", "Densitatea trebuie să fie un număr."))?
+            .filter(|v| *v > 0.0);
+        if !self.density.trim().is_empty() && density.is_none() {
+            return Err(("Density must be > 0.", "Densitatea trebuie să fie > 0."));
+        }
+        let dhf_kj_mol = parse_opt_f64(&self.dhf)
+            .map_err(|_| ("ΔH°f must be a valid number.", "ΔH°f trebuie să fie un număr."))?;
+        let s_j_mol_k = parse_opt_f64(&self.entropy)
+            .map_err(|_| ("S° must be ≥ 0.", "S° trebuie să fie ≥ 0."))?;
+        if s_j_mol_k.is_some_and(|v| v < 0.0) {
+            return Err(("S° must be ≥ 0.", "S° trebuie să fie ≥ 0."));
+        }
+        let melting_c = parse_opt_f64(&self.melting)
+            .map_err(|_| ("m.p. must be a valid number.", "Punctul de topire invalid."))?;
+        let boiling_c = parse_opt_f64(&self.boiling)
+            .map_err(|_| ("b.p. must be a valid number.", "Punctul de fierbere invalid."))?;
+
+        let kinds = DRAFT_ACID_BASE_KINDS;
+        let kind = kinds[self.acid_base_idx.min(kinds.len() - 1)].0;
+        let ab_val = if matches!(self.acid_base_idx, 0 | 5) {
+            None
+        } else {
+            parse_opt_f64(&self.acid_base_val)
+                .map_err(|_| ("Acid/base value invalid.", "Valoare acid/bază invalidă."))?
+        };
+        let ab = crate::types::AcidBase::from_wire(kind, ab_val);
+        let (acid_base, acid_base_val) = ab.wire_parts();
+
+        Ok(crate::community::CreateSubstancePayload {
+            name: name.to_owned(),
+            formula: formula.to_owned(),
+            aliases: self.aliases.trim().to_owned(),
+            category: self.category.wire_name().to_owned(),
+            phase: self.phase.code().to_owned(),
+            molarity,
+            density,
+            dhf_kj_mol,
+            s_j_mol_k,
+            acid_base: acid_base.to_owned(),
+            acid_base_val,
+            solubility: self.solubility.wire_name().to_owned(),
+            melting_c,
+            boiling_c,
+            hazards: self.hazards.trim().to_owned(),
+            notes: self.notes.trim().to_owned(),
+            author: self.author.trim().to_owned(),
+        })
+    }
+}
+
+fn parse_opt_f64(raw: &str) -> Result<Option<f64>, ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let normalized = trimmed.replace(',', ".");
+    match normalized.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(Some(v)),
+        _ => Err(()),
     }
 }

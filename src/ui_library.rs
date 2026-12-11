@@ -19,9 +19,10 @@ pub struct LibraryState {
     pub search: String,
     pub category: Option<SubstanceCategory>,
     pub phase: Option<Phase>,
+    pub community_only: bool,
     pub selected_idx: Option<usize>,
     cached_indices: Vec<usize>,
-    cache_key: (String, Option<SubstanceCategory>, Option<Phase>, usize),
+    cache_key: (String, Option<SubstanceCategory>, Option<Phase>, bool, u64),
 }
 
 impl Default for LibraryState {
@@ -30,25 +31,48 @@ impl Default for LibraryState {
             search: String::new(),
             category: None,
             phase: None,
+            community_only: false,
             selected_idx: None,
             cached_indices: Vec::new(),
-            cache_key: (String::new(), None, None, usize::MAX),
+            cache_key: (String::new(), None, None, false, 0),
         }
     }
 }
 
 impl LibraryState {
     fn refresh_cache(&mut self) {
-        let total = substances::all().len();
-        if self.cache_key.3 == total
+        let ver = substances::version();
+        if self.community_only && substances::community_count() == 0 {
+            self.community_only = false;
+        }
+        if self.cache_key.4 == ver
             && self.cache_key.1 == self.category
             && self.cache_key.2 == self.phase
+            && self.cache_key.3 == self.community_only
             && self.cache_key.0 == self.search
         {
             return;
         }
-        self.cached_indices = substances::filter_indices(&self.search, self.category, self.phase);
-        self.cache_key = (self.search.clone(), self.category, self.phase, total);
+        self.cached_indices = substances::filter_indices_scoped(
+            &self.search,
+            self.category,
+            self.phase,
+            self.community_only,
+        );
+        self.cache_key = (
+            self.search.clone(),
+            self.category,
+            self.phase,
+            self.community_only,
+            ver,
+        );
+    }
+
+    pub fn select_by_id(&mut self, id: &str) {
+        let all = substances::all();
+        if let Some(idx) = all.iter().position(|s| s.id.as_ref() == id) {
+            self.selected_idx = Some(idx);
+        }
     }
 
     pub fn show_sidebar(&mut self, ui: &mut Ui, pal: &Palette, lang: Lang) -> Option<PickerAction> {
@@ -66,6 +90,17 @@ impl LibraryState {
                     .color(pal.text),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if ui
+                    .small_button("+")
+                    .on_hover_text(lang.pick(
+                        "Create custom solution / substance (PostgreSQL)",
+                        "Creează soluție / substanță nouă (PostgreSQL)",
+                    ))
+                    .clicked()
+                {
+                    action = Some(PickerAction::OpenCreator);
+                }
                 ui.label(
                     RichText::new(format!("({count} / {total})"))
                         .monospace()
@@ -219,7 +254,7 @@ impl LibraryState {
                         Pos2::new(body_rect.right() - 2.0, row_rect.bottom() - 2.0),
                     ));
 
-                    let mut top_job = formula_job(s.formula, 12.2, pal.text);
+                    let mut top_job = formula_job(&s.formula, 12.2, pal.text);
                     if let Some(m) = s.molarity {
                         top_job.append(
                             &format!("  {}", fmt_molarity(m)),
@@ -325,15 +360,49 @@ impl LibraryState {
                 }
             }
 
-            if self.category.is_some() || self.phase.is_some() || !self.search.is_empty() {
+            if self.category.is_some()
+                || self.phase.is_some()
+                || self.community_only
+                || !self.search.is_empty()
+            {
                 if ui.small_button(lang.pick("Reset", "Resetează")).clicked() {
                     self.search.clear();
                     self.category = None;
                     self.phase = None;
+                    self.community_only = false;
+                }
+            }
+
+            let comm_n = substances::community_count();
+            if comm_n > 0 {
+                let chip_lbl = format!("DB ({comm_n})");
+                if filter_chip(ui, &chip_lbl, Some(pal.ok), self.community_only, pal).clicked() {
+                    self.community_only = !self.community_only;
                 }
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if ui
+                    .small_button(lang.pick("+ New", "+ Nou"))
+                    .on_hover_text(lang.pick(
+                        "Create custom solution / substance (saved in PostgreSQL)",
+                        "Creează soluție / substanță nouă (salvată în PostgreSQL)",
+                    ))
+                    .clicked()
+                {
+                    action = Some(PickerAction::OpenCreator);
+                }
+                if !cfg!(target_arch = "wasm32") {
+                    let dl_lbl = if comm_n > 0 {
+                        lang.pick("Sync DB", "Sincr. DB")
+                    } else {
+                        lang.pick("Download +10k", "Descarcă +10k")
+                    };
+                    if ui.small_button(dl_lbl).clicked() {
+                        action = Some(PickerAction::OpenCommunity);
+                    }
+                }
                 ui.label(
                     RichText::new(format!("{count} / {total} {}", lang.pick("entries", "intrări")))
                         .monospace()
@@ -510,7 +579,7 @@ impl LibraryState {
                         // Formula
                         {
                             let r = col_rect(row_rect, cols.formula);
-                            let mut job = formula_job(s.formula, 12.0, pal.text);
+                            let mut job = formula_job(&s.formula, 12.0, pal.text);
                             job.wrap = TextWrapping::truncate_at_width((r.width() - 8.0).max(12.0));
                             let g = ui.fonts(|f| f.layout_job(job));
                             p.with_clip_rect(r.shrink2(Vec2::new(3.0, 1.0))).galley(
@@ -779,7 +848,7 @@ fn draw_detail_panel(ui: &mut Ui, s: &Substance, pal: &Palette, lang: Lang) -> O
             let s_name = lang.substance_name(s);
             let s_aliases = lang.substance_aliases(s);
             let s_notes = lang.substance_notes(s);
-            ui.label(formula_job(s.formula, 20.0, pal.text));
+            ui.label(formula_job(&s.formula, 20.0, pal.text));
             ui.label(RichText::new(s_name).strong().size(14.5).color(pal.text));
             if !s_aliases.is_empty() {
                 ui.label(RichText::new(s_aliases).size(11.0).color(pal.muted));
@@ -802,6 +871,14 @@ fn draw_detail_panel(ui: &mut Ui, s: &Substance, pal: &Palette, lang: Lang) -> O
                 );
                 if let Some(m) = s.molarity {
                     badge(ui, &fmt_molarity(m), pal.accent, pal.accent_soft);
+                }
+                if s.is_community {
+                    badge(
+                        ui,
+                        "DB",
+                        pal.ok,
+                        blend(pal.panel, pal.ok, if pal.dark { 0.22 } else { 0.13 }),
+                    );
                 }
             });
 
@@ -828,18 +905,18 @@ fn draw_detail_panel(ui: &mut Ui, s: &Substance, pal: &Palette, lang: Lang) -> O
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                 if ui.small_button(lang.pick("Solution Prep", "Prep. soluție")).clicked() {
                     action = Some(PickerAction::SendToPrep {
-                        formula: s.formula.to_owned(),
+                        formula: s.formula.to_string(),
                         molarity: s.molarity,
                     });
                 }
                 if ui.small_button(lang.pick("Mass Analyzer", "Analizator masă")).clicked() {
                     action = Some(PickerAction::SendToAnalyzer {
-                        formula: s.formula.to_owned(),
+                        formula: s.formula.to_string(),
                     });
                 }
                 if ui.small_button(lang.pick("Find Reactions", "Caută reacții")).clicked() {
                     action = Some(PickerAction::FilterReactions {
-                        formula: s.formula.to_owned(),
+                        formula: s.formula.to_string(),
                     });
                 }
             });
@@ -900,11 +977,11 @@ fn draw_detail_panel(ui: &mut Ui, s: &Substance, pal: &Palette, lang: Lang) -> O
 
                     if !s.hazards.is_empty() {
                         ui.label(RichText::new(lang.pick("Hazards", "Pericole")).size(11.0).color(pal.muted));
-                        ui.label(RichText::new(lang.hazards(s.hazards)).size(11.0).strong().color(pal.warn));
+                        ui.label(RichText::new(lang.hazards(&s.hazards)).size(11.0).strong().color(pal.warn));
                         ui.end_row();
                     }
 
-                    prop_row(ui, lang.pick("Catalog ID", "ID catalog"), s.id, true, pal);
+                    prop_row(ui, lang.pick("Catalog ID", "ID catalog"), &s.id, true, pal);
                 });
 
             ui.add_space(10.0);
@@ -920,7 +997,7 @@ fn draw_detail_panel(ui: &mut Ui, s: &Substance, pal: &Palette, lang: Lang) -> O
             );
             ui.add_space(4.0);
 
-            match parse_formula(s.formula) {
+            match parse_formula(&s.formula) {
                 Ok(parsed) => {
                     draw_mass_bar(ui, &parsed.fractions, pal, 20.0, lang);
                     if parsed.charge != 0 {
@@ -1025,7 +1102,7 @@ fn substance_tooltip(ui: &mut Ui, s: &Substance, pal: &Palette, lang: Lang) {
             RichText::new(format!(
                 "{}: {}",
                 lang.pick("Hazards", "Pericole"),
-                lang.hazards(s.hazards)
+                lang.hazards(&s.hazards)
             ))
             .size(10.5)
             .color(pal.warn),
@@ -1076,15 +1153,15 @@ fn display_label(s: &Substance) -> String {
         Some(m) if !s.name.contains(" M") && !s.name.ends_with('M') => {
             format!("{} ({})", s.name, fmt_molarity(m))
         }
-        _ => s.name.to_owned(),
+        _ => s.name.to_string(),
     }
 }
 
 fn make_add_reactant(s: &Substance) -> PickerAction {
     PickerAction::AddReactant {
-        formula: s.formula.to_owned(),
+        formula: s.formula.to_string(),
         label: display_label(s),
-        substance_id: Some(s.id.to_owned()),
+        substance_id: Some(s.id.to_string()),
         phase: s.phase,
         molarity: s.molarity,
     }
@@ -1092,7 +1169,7 @@ fn make_add_reactant(s: &Substance) -> PickerAction {
 
 fn make_add_product(s: &Substance) -> PickerAction {
     PickerAction::AddProduct {
-        formula: s.formula.to_owned(),
+        formula: s.formula.to_string(),
         phase: s.phase,
     }
 }

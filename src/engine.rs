@@ -1676,24 +1676,8 @@ pub fn match_reactions(reactant_formulas: &[String]) -> ReactionMatches {
 // Stoichiometry, gas law, Hess's law thermodynamics, and aqueous pH/ΔT
 // ---------------------------------------------------------------------------
 
-fn lookup_exact_phase_thermo(canonical: &str, phase: Phase) -> Option<&'static Substance> {
-    let mut best: Option<(&'static Substance, i32)> = None;
-    for s in substances::all() {
-        if s.canonical != canonical || s.phase != phase || s.dhf_kj_mol.is_none() {
-            continue;
-        }
-        let mut score = 0;
-        if s.molarity.is_none() {
-            score += 40;
-        }
-        if s.s_j_mol_k.is_some() {
-            score += 10;
-        }
-        if best.is_none_or(|(_, bs)| score > bs) {
-            best = Some((s, score));
-        }
-    }
-    best.map(|(s, _)| s)
+fn lookup_exact_phase_thermo(canonical: &str, phase: Phase) -> Option<Substance> {
+    substances::best_thermo_by_formula(canonical, phase)
 }
 
 fn is_reference_element(canonical: &str, phase: Phase) -> bool {
@@ -1714,7 +1698,7 @@ fn lookup_thermo(term: &BalancedTerm) -> (Option<f64>, Option<f64>) {
         None => None,
     };
 
-    let mut dhf = chosen.and_then(|s| s.dhf_kj_mol);
+    let mut dhf = chosen.as_ref().and_then(|s| s.dhf_kj_mol);
     let s_val = chosen.and_then(|s| s.s_j_mol_k);
     if dhf.is_none() && is_reference_element(&term.canonical, term.phase) {
         dhf = Some(0.0);
@@ -1896,7 +1880,11 @@ pub fn calculate_experiment(req: &ExperimentRequest) -> ExperimentResult {
             continue;
         }
 
-        if let Some(sub) = by_id_sub.or_else(|| substances::best_by_formula(&input_canon, Some(input.phase))) {
+        if let Some(sub) = by_id_sub
+            .as_ref()
+            .cloned()
+            .or_else(|| substances::best_by_formula(&input_canon, Some(input.phase)))
+        {
             if let AcidBase::Buffer(ph) = sub.acid_base {
                 if input.amount > 0.0 {
                     buffer_phs.push(ph);
@@ -2738,11 +2726,11 @@ mod tests {
         );
         let mut ids = BTreeSet::new();
         let mut failures = Vec::new();
-        for s in catalog {
-            if !ids.insert(s.id) {
+        for s in catalog.iter() {
+            if !ids.insert(s.id.as_ref()) {
                 failures.push(format!("duplicate id '{}'", s.id));
             }
-            match parse_formula(s.formula) {
+            match parse_formula(&s.formula) {
                 Ok(parsed) => {
                     if !(parsed.molar_mass.is_finite() && parsed.molar_mass > 0.0) {
                         failures.push(format!(

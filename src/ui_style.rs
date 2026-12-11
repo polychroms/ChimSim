@@ -36,6 +36,8 @@ pub enum PickerAction {
         formula: String,
     },
     InsertSymbol(String),
+    OpenCommunity,
+    OpenCreator,
 }
 
 #[derive(Debug, Clone, Copy)]

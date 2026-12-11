@@ -4,19 +4,22 @@ set -eu
 OUT="/etc/nginx/conf.d/ai.inc"
 UPSTREAM="$(printf '%s' "${AI_UPSTREAM:-}" | sed 's:/*$::')"
 MODEL="${AI_MODEL:-qwen2.5-0.5b-instruct-q4_k_m.gguf}"
+DB_UPSTREAM="$(printf '%s' "${DB_API_UPSTREAM:-}" | sed 's:/*$::')"
 
-if [ -n "${UPSTREAM}" ]; then
-    case "${UPSTREAM}" in
-        http://*|https://*) ;;
+validate_http_url() {
+    case "$1" in
+        http://*|https://*) printf '%s' "$1" | tr -cd 'A-Za-z0-9.:/_-' ;;
+        "") printf '' ;;
         *)
-            echo "chimsim: ignoring invalid AI_UPSTREAM (must start with http:// or https://)" >&2
-            UPSTREAM=""
+            echo "chimsim: ignoring invalid upstream URL '$1' (must start with http:// or https://)" >&2
+            printf ''
             ;;
     esac
-fi
+}
 
 # Strip control characters, quotes, and semicolons to keep nginx and JSON blocks safe.
-UPSTREAM="$(printf '%s' "${UPSTREAM}" | tr -cd 'A-Za-z0-9.:/_-')"
+UPSTREAM="$(validate_http_url "${UPSTREAM}")"
+DB_UPSTREAM="$(validate_http_url "${DB_UPSTREAM}")"
 MODEL="$(printf '%s' "${MODEL}" | tr -cd 'A-Za-z0-9.:/_-')"
 
 if [ -n "${UPSTREAM}" ] && [ -n "${MODEL}" ]; then
@@ -52,6 +55,46 @@ location = /api/ai/chat {
     default_type application/json;
     add_header Cache-Control "no-store" always;
     return 503 '{"error":"AI_UPSTREAM is not configured on this server."}';
+}
+EOF
+fi
+
+if [ -n "${DB_UPSTREAM}" ]; then
+    cat >> "${OUT}" <<EOF
+
+location = /api/substances/status {
+    proxy_pass ${DB_UPSTREAM}/api/substances/status;
+    proxy_http_version 1.1;
+    proxy_set_header Host \$proxy_host;
+    proxy_set_header Connection "";
+    add_header Cache-Control "no-store" always;
+}
+
+location = /api/substances {
+    client_max_body_size 64k;
+    limit_except GET POST { deny all; }
+    proxy_pass ${DB_UPSTREAM}/api/substances\$is_args\$args;
+    proxy_http_version 1.1;
+    proxy_set_header Host \$proxy_host;
+    proxy_set_header Connection "";
+    proxy_read_timeout 60s;
+    proxy_send_timeout 30s;
+    add_header Cache-Control "no-store" always;
+}
+EOF
+else
+    cat >> "${OUT}" <<'EOF'
+
+location = /api/substances/status {
+    default_type application/json;
+    add_header Cache-Control "no-store" always;
+    return 200 '{"enabled":false,"total":0,"seed_count":0,"user_count":0}';
+}
+
+location = /api/substances {
+    default_type application/json;
+    add_header Cache-Control "no-store" always;
+    return 503 '{"error":"DB_API_UPSTREAM is not configured on this server."}';
 }
 EOF
 fi
