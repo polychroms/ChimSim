@@ -1,6 +1,6 @@
 //! Shared community PostgreSQL substance/solution client, auth sessions, and local cache.
 //! Desktop downloads on demand (`ureq`, works in both `-ai` and `-no-ai` builds) and caches
-//! locally; WebAssembly automatically fetches `./api/substances` on startup.
+//! locally; WebAssembly automatically fetches `/api/substances` on startup.
 
 use std::path::Path;
 
@@ -309,7 +309,11 @@ pub fn endpoint_url(server_url: &str, path: &str) -> Result<String, String> {
     #[cfg(target_arch = "wasm32")]
     {
         if trimmed.is_empty() {
-            return Ok(format!(".{path}"));
+            return Ok(if path.starts_with('/') {
+                path.to_owned()
+            } else {
+                format!("/{path}")
+            });
         }
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             return Ok(format!("{trimmed}{path}"));

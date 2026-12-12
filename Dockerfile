@@ -22,6 +22,7 @@ RUN cargo build --release --locked --target wasm32-unknown-unknown \
     && wasm-bindgen --target web --no-typescript --out-dir /out/pkg \
          target/wasm32-unknown-unknown/release/chimsim.wasm \
     && cp web/index.html /out/index.html \
+    && cp web/app.html /out/app.html \
     && cp logo.svg /out/logo.svg \
     && cp assets/icon.png /out/icon.png
 

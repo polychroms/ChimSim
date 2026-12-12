@@ -2,77 +2,342 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
-  <title>ChimSim - 2D Chemistry Equation Calculator</title>
-  <link rel="icon" type="image/svg+xml" href="./logo.svg" />
-  <link rel="icon" type="image/png" sizes="256x256" href="./icon.png" />
-  <link rel="apple-touch-icon" href="./icon.png" />
-  <meta property="og:image" content="./icon.png" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ChimSim — 2D Chemistry Equation &amp; Experiment Calculator</title>
+  <meta name="description" content="Pure-Rust 2D chemistry equation balancer, stoichiometry calculator, periodic table, substance & reaction library, and optional EN/RO AI assistant." />
+  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+  <link rel="icon" type="image/png" sizes="256x256" href="/icon.png" />
+  <link rel="apple-touch-icon" href="/icon.png" />
+  <meta property="og:title" content="ChimSim — 2D Chemistry Equation Calculator" />
+  <meta property="og:description" content="Launch the WebAssembly chemistry calculator or download native builds on GitHub." />
+  <meta property="og:image" content="/icon.png" />
   <style>
+    :root {
+      --bg: #0f1318;
+      --bg-card: #151b23;
+      --bg-chip: #1b2430;
+      --border: #263241;
+      --text: #e6edf3;
+      --muted: #8b98a8;
+      --blue: #3b9eff;
+      --cyan: #36b2c9;
+      --green: #3fb96b;
+    }
+    * { box-sizing: border-box; }
     html, body {
       margin: 0;
       padding: 0;
-      width: 100%;
-      height: 100%;
-      overflow: hidden;
-      background: #111418;
-      color: #e6edf3;
+      min-height: 100%;
+      background:
+        radial-gradient(900px 420px at 50% -80px, rgba(59, 158, 255, 0.14), transparent 70%),
+        var(--bg);
+      color: var(--text);
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.5;
     }
-    canvas#chimsim_canvas {
-      display: block;
-      width: 100%;
-      height: 100%;
-      position: absolute;
-      inset: 0;
+    a { color: inherit; text-decoration: none; }
+    .wrap {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 0 22px;
     }
-    #loading {
-      position: fixed;
-      inset: 0;
+    header {
+      border-bottom: 1px solid var(--border);
+      background: rgba(15, 19, 24, 0.92);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .nav {
       display: flex;
-      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-height: 60px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.01em;
+    }
+    .brand img {
+      width: 30px;
+      height: 30px;
+      display: block;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      background: var(--bg-chip);
+      padding: 2px 7px;
+      border-radius: 5px;
+      letter-spacing: 0.04em;
+      white-space: nowrap;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: nowrap;
+    }
+    @media (max-width: 600px) {
+      .badge { display: none; }
+      .nav-links { gap: 4px; }
+      .nav-link { padding: 5px 8px; font-size: 13px; }
+    }
+    .nav-link {
+      padding: 6px 12px;
+      border-radius: 6px;
+      font-size: 14px;
+      color: var(--muted);
+      border: 1px solid transparent;
+      white-space: nowrap;
+      transition: border-color 0.15s, color 0.15s, background 0.15s;
+    }
+    .nav-link:hover {
+      color: var(--text);
+      border-color: var(--border);
+      background: var(--bg-card);
+    }
+    .nav-link.primary {
+      background: var(--blue);
+      color: #09121b;
+      font-weight: 600;
+    }
+    .nav-link.primary:hover {
+      background: #58aeff;
+      border-color: transparent;
+      color: #09121b;
+    }
+    main {
+      padding: 58px 0 64px;
+    }
+    .hero {
+      text-align: center;
+      max-width: 740px;
+      margin: 0 auto 48px;
+    }
+    .hero-logo {
+      width: 76px;
+      height: 76px;
+      margin: 0 auto 18px;
+      display: block;
+    }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--cyan);
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 16px;
+    }
+    h1 {
+      margin: 0 0 14px;
+      font-size: clamp(28px, 4.5vw, 42px);
+      line-height: 1.15;
+      letter-spacing: -0.02em;
+    }
+    .lead {
+      margin: 0 auto 28px;
+      color: var(--muted);
+      font-size: 16.5px;
+      max-width: 620px;
+    }
+    .cta-row {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .btn {
+      display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 12px;
-      background: #111418;
-      z-index: 10;
-      font-size: 14px;
-      color: #8b98a8;
+      gap: 8px;
+      padding: 11px 20px;
+      border-radius: 8px;
+      font-size: 15px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      transition: transform 0.12s, border-color 0.15s, background 0.15s;
     }
-    .logo {
-      width: 56px;
-      height: 56px;
-      display: block;
+    .btn:hover {
+      border-color: #3d5168;
+      background: var(--bg-chip);
+      transform: translateY(-1px);
     }
-    .spinner {
-      width: 20px;
-      height: 20px;
-      border: 2px solid #2c3540;
-      border-top-color: #3b9eff;
+    .btn-primary {
+      background: var(--blue);
+      border-color: var(--blue);
+      color: #08111a;
+    }
+    .btn-primary:hover {
+      background: #58aeff;
+      border-color: #58aeff;
+      color: #08111a;
+    }
+    .btn-sub {
+      margin-top: 14px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .btn-sub a {
+      color: var(--blue);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    @media (max-width: 720px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px 20px;
+    }
+    .card h2 {
+      margin: 0 0 6px;
+      font-size: 15.5px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
       border-radius: 50%;
-      animation: spin 0.8s linear infinite;
+      flex: none;
     }
-    @keyframes spin {
-      to { transform: rotate(360deg); }
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 13.8px;
     }
+    .eq-sample {
+      margin-top: 28px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 14px;
+    }
+    .eq-formula { color: var(--text); }
+    .eq-formula .arrow { color: var(--blue); padding: 0 6px; }
+    .eq-meta {
+      color: var(--green);
+      font-size: 12.5px;
+    }
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 20px 0 28px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .foot {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .foot-links {
+      display: flex;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .foot-links a:hover { color: var(--text); }
   </style>
 </head>
 <body>
-  <div id="loading">
-    <img class="logo" src="./logo.svg" alt="ChimSim" width="56" height="56" />
-    <div class="spinner"></div>
-    <span>Loading ChimSim…</span>
-  </div>
-  <canvas id="chimsim_canvas"></canvas>
-  <script type="module">
-    import init from "./pkg/chimsim.js";
-    init().catch((err) => {
-      const el = document.getElementById("loading");
-      if (el) {
-        el.innerHTML = `<p style="color:#f05a5a;max-width:460px;text-align:center;">Failed to load ChimSim WebAssembly bundle: ${String(err)}</p>`;
-      }
-      console.error(err);
-    });
-  </script>
+  <header>
+    <div class="wrap nav">
+      <a class="brand" href="/">
+        <img src="/logo.svg" alt="ChimSim logo" />
+        <span>ChimSim</span>
+        <span class="badge">2D CALC</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a class="nav-link primary" href="/app">Web App</a>
+        <a class="nav-link" href="https://github.com/polychroms/ChimSim/releases" target="_blank" rel="noopener noreferrer">Downloads</a>
+        <a class="nav-link" href="https://github.com/polychroms/ChimSim" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <img class="hero-logo" src="/logo.svg" alt="ChimSim" />
+      <div class="eyebrow">Rust + egui · WebAssembly &amp; Native Desktop</div>
+      <h1>Pure 2D Chemistry Equation &amp; Experiment Calculator</h1>
+      <p class="lead">
+        Balance molecular, ionic, and redox equations with exact checked-rational math, track stoichiometry and limiting reagents, browse 12,600+ substances and 10,800+ reactions, and run bilingual EN/RO AI explanations.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="/app">Launch Web App →</a>
+        <a class="btn" href="https://github.com/polychroms/ChimSim" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+        <a class="btn" href="https://github.com/polychroms/ChimSim/releases/latest" target="_blank" rel="noopener noreferrer">Desktop Releases</a>
+      </div>
+      <div class="btn-sub">
+        Direct web app URL: <a href="/app">https://chimsim.polychroms.dev/app</a> · Desktop builds for Linux, Windows &amp; macOS (<code>-ai</code> &amp; <code>-no-ai</code>)
+      </div>
+    </section>
+
+    <section class="grid" aria-label="Capabilities">
+      <article class="card">
+        <h2><span class="dot" style="background: var(--blue);"></span>Exact Stoichiometry &amp; Energetics</h2>
+        <p>Checked-rational matrix balancing, limiting reagent detection, product yields, ideal gas volumes (<code>PV = nRT</code>), Hess's law <code>ΔH°</code> / <code>ΔG°</code>, and estimated aqueous <code>ΔT</code> &amp; <code>pH</code>.</p>
+      </article>
+      <article class="card">
+        <h2><span class="dot" style="background: var(--cyan);"></span>Periodic Table, Library &amp; Reactions</h2>
+        <p>Interactive 118-element periodic table with 9 heatmap modes, 1,220+ built-in substances synced with the live PostgreSQL catalog, and 10,868 EN/RO reaction presets.</p>
+      </article>
+      <article class="card">
+        <h2><span class="dot" style="background: var(--green);"></span>Widgets Deck &amp; Lab Calculators</h2>
+        <p>Persistent sidebar for Lab Data tables, Quick Reagents, Notes, Checklists, and Pinned Reactions, plus Molar Mass, Solution Prep, Dilution, and Empirical Formula tools.</p>
+      </article>
+      <article class="card">
+        <h2><span class="dot" style="background: #a371f7;"></span>Optional EN / RO AI Assistant</h2>
+        <p>Web runs on the hosted GPU server (5/24h per IP). Desktop <code>-ai</code> lets you switch between hosted Server (10/24h) or unlimited offline local GGUF inference on GPU, NPU, or CPU.</p>
+      </article>
+    </section>
+
+    <div class="eq-sample" aria-label="Example reaction">
+      <span class="eq-formula">2 HCl<sub>(aq)</sub> + CaCO<sub>3(s)</sub> <span class="arrow">→</span> CaCl<sub>2(aq)</sub> + H<sub>2</sub>O<sub>(l)</sub> + CO<sub>2(g)</sub></span>
+      <span class="eq-meta">Mass conserved · Exothermic (ΔH° = -15.2 kJ/mol)</span>
+    </div>
+  </main>
+
+  <footer>
+    <div class="wrap foot">
+      <span>ChimSim · MIT License</span>
+      <div class="foot-links">
+        <a href="/app">Web App (/app)</a>
+        <a href="https://github.com/polychroms/ChimSim" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/polychroms/ChimSim/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+      </div>
+    </div>
+  </footer>
 </body>
 </html>

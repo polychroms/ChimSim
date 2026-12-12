@@ -1,5 +1,5 @@
-//! Browser LLM client calling ChimSim's same-origin nginx proxy (`./api/ai/status` and
-//! `./api/ai/chat`) backed by an optional OpenAI-compatible GPU server (e.g. LocalAI / Ollama).
+//! Browser LLM client calling ChimSim's same-origin nginx proxy (`/api/ai/status`,
+//! `/api/ai/quota`, and `/api/ai/chat`) backed by an optional OpenAI-compatible GPU server.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -377,7 +377,7 @@ impl Default for LlmManager {
 
 async fn fetch_status() -> Result<StatusResponse, String> {
     let window = web_sys::window().ok_or_else(|| "No browser window".to_owned())?;
-    let resp_val = JsFuture::from(window.fetch_with_str("./api/ai/status"))
+    let resp_val = JsFuture::from(window.fetch_with_str("/api/ai/status"))
         .await
         .map_err(js_err)?;
     let resp: web_sys::Response = resp_val.dyn_into().map_err(js_err)?;
@@ -393,7 +393,7 @@ async fn fetch_status() -> Result<StatusResponse, String> {
 
 async fn fetch_web_quota() -> Result<QuotaResponse, String> {
     let window = web_sys::window().ok_or_else(|| "No browser window".to_owned())?;
-    let resp_val = JsFuture::from(window.fetch_with_str("./api/ai/quota?scope=web"))
+    let resp_val = JsFuture::from(window.fetch_with_str("/api/ai/quota?scope=web"))
         .await
         .map_err(js_err)?;
     let resp: web_sys::Response = resp_val.dyn_into().map_err(js_err)?;
@@ -437,7 +437,7 @@ async fn fetch_completion(
     headers.set("Content-Type", "application/json").map_err(js_err)?;
     opts.set_headers(&headers);
 
-    let req = web_sys::Request::new_with_str_and_init("./api/ai/chat", &opts).map_err(js_err)?;
+    let req = web_sys::Request::new_with_str_and_init("/api/ai/chat", &opts).map_err(js_err)?;
     let window = web_sys::window().ok_or_else(|| "No browser window".to_owned())?;
     let resp_val = JsFuture::from(window.fetch_with_request(&req))
         .await
