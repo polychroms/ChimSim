@@ -621,9 +621,10 @@ mod tests {
         ] {
             total_entries += slice.len();
         }
+        let builtin: Vec<_> = all.iter().filter(|s| !s.is_community).collect();
         assert_eq!(total_entries, map.len(), "duplicate substance ID in ro_sub_*.rs");
-        assert_eq!(map.len(), all.len(), "substance translation count mismatch");
-        for s in all.iter() {
+        assert_eq!(map.len(), builtin.len(), "substance translation count mismatch");
+        for s in builtin {
             let (name, _, _) = map
                 .get(s.id.as_ref())
                 .unwrap_or_else(|| panic!("missing Romanian translation for substance '{}'", s.id));

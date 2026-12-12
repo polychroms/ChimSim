@@ -26,6 +26,7 @@ use crate::ui_style::{
     badge, blend, draw_logo_mark, draw_mass_bar, filter_chip, formula_job, install_fonts, Palette,
     PickerAction,
 };
+use crate::ui_widgets::{ActiveReactionSnapshot, WidgetBoardState};
 
 const AI_COMPILED: bool = cfg!(any(target_arch = "wasm32", feature = "ai"));
 const R_ATM: f64 = 0.082_057_366;
@@ -233,7 +234,7 @@ pub struct ChimSimApp {
     lang: Lang,
     dark_mode: bool,
     applied_dark_mode: Option<bool>,
-    show_lib_sidebar: bool,
+    show_widgets_sidebar: bool,
     show_ptable_drawer: bool,
 
     temp_c: f64,
@@ -258,6 +259,7 @@ pub struct ChimSimApp {
 
     ptable: PTableState,
     library: LibraryState,
+    widgets: WidgetBoardState,
 
     rxn_search: String,
     rxn_category: Option<ReactionCategory>,
@@ -350,7 +352,7 @@ impl ChimSimApp {
             lang: Lang::En,
             dark_mode: true,
             applied_dark_mode: Some(true),
-            show_lib_sidebar: true,
+            show_widgets_sidebar: true,
             show_ptable_drawer: false,
 
             temp_c: 25.0,
@@ -379,6 +381,7 @@ impl ChimSimApp {
 
             ptable: PTableState::default(),
             library: LibraryState::default(),
+            widgets: WidgetBoardState::load_or_default(),
 
             rxn_search: String::new(),
             rxn_category: None,
@@ -819,6 +822,32 @@ impl ChimSimApp {
                     self.set_toast(format!("{} {sym}", self.lang.pick("Inserted", "Inserat")));
                 }
             },
+            PickerAction::LoadCustomEquation {
+                equation,
+                temp_c,
+                pressure_atm,
+                yield_pct,
+            } => {
+                if let Some(t) = temp_c.filter(|v| v.is_finite()) {
+                    self.temp_c = t.clamp(-273.0, 4000.0);
+                }
+                if let Some(p) = pressure_atm.filter(|v| v.is_finite() && *v > 0.0) {
+                    self.pressure_atm = p.clamp(0.01, 500.0);
+                }
+                if let Some(y) = yield_pct.filter(|v| v.is_finite()) {
+                    self.yield_pct = y.clamp(0.0, 100.0);
+                }
+                self.custom_eq = equation;
+                self.custom_eq_edited = true;
+                self.mode = CalcMode::CustomEquation;
+                self.tab = Tab::Calculator;
+                self.recompute();
+                self.set_toast(
+                    self.lang
+                        .pick("Loaded pinned reaction", "Reacție fixată încărcată")
+                        .to_owned(),
+                );
+            }
             PickerAction::OpenCommunity => {
                 if !cfg!(target_arch = "wasm32")
                     && substances::community_count() == 0
@@ -2093,39 +2122,39 @@ impl ChimSimApp {
                                 self.show_ptable_drawer = !self.show_ptable_drawer;
                             }
 
-                            let lib_btn = egui::Button::new(
-                                RichText::new(lang.pick("Library", "Biblio.")).size(11.5).color(
-                                    if self.show_lib_sidebar {
+                            let widgets_btn = egui::Button::new(
+                                RichText::new(lang.pick("Widgets", "Widgeturi"))
+                                    .size(11.5)
+                                    .color(if self.show_widgets_sidebar {
                                         pal.accent
                                     } else {
                                         pal.text
-                                    },
-                                ),
+                                    }),
                             )
-                            .fill(if self.show_lib_sidebar {
+                            .fill(if self.show_widgets_sidebar {
                                 pal.accent_soft
                             } else {
                                 pal.panel_alt
                             })
                             .stroke(Stroke::new(
                                 1.0_f32,
-                                if self.show_lib_sidebar {
+                                if self.show_widgets_sidebar {
                                     pal.accent
                                 } else {
                                     pal.border
                                 },
                             ))
                             .corner_radius(CornerRadius::same(3))
-                            .min_size(Vec2::new(52.0, 24.0));
+                            .min_size(Vec2::new(56.0, 24.0));
                             if ui
-                                .add(lib_btn)
+                                .add(widgets_btn)
                                 .on_hover_text(lang.pick(
-                                    "Show / hide left Substance Library sidebar",
-                                    "Afișează / ascunde panoul Bibliotecă de substanțe",
+                                    "Show / hide left Custom Widgets sidebar",
+                                    "Afișează / ascunde panoul Widgeturi personalizate",
                                 ))
                                 .clicked()
                             {
-                                self.show_lib_sidebar = !self.show_lib_sidebar;
+                                self.show_widgets_sidebar = !self.show_widgets_sidebar;
                             }
 
                             draw_vsep(ui, pal.border, 18.0);
@@ -5607,20 +5636,37 @@ impl eframe::App for ChimSimApp {
             );
         }
 
-        if self.tab == Tab::Calculator && self.show_lib_sidebar {
+        if self.tab == Tab::Calculator && self.show_widgets_sidebar {
+            let active_snapshot = self.balanced.as_ref().map(|bal| ActiveReactionSnapshot {
+                title: self
+                    .active_reaction
+                    .map(|r| self.lang.reaction_name(r).to_owned())
+                    .unwrap_or_else(|| self.lang.pick("Pinned Reaction", "Reacție fixată").to_owned()),
+                equation: bal.format_plain(true),
+                temp_c: self.temp_c,
+                pressure_atm: self.pressure_atm,
+                yield_pct: self.yield_pct,
+                dh_kj_mol: self
+                    .experiment
+                    .as_ref()
+                    .and_then(|e| e.dh_kj_mol)
+                    .or_else(|| self.active_reaction.and_then(|r| r.dh_kj_mol)),
+            });
             let side_frame = Frame {
                 fill: pal.panel,
                 stroke: Stroke::NONE,
                 inner_margin: Margin::symmetric(8, 7),
                 ..Default::default()
             };
-            let resp = egui::SidePanel::left("library_sidebar")
-                .default_width(286.0)
-                .width_range(240.0..=380.0)
+            let resp = egui::SidePanel::left("widgets_sidebar")
+                .default_width(292.0)
+                .width_range(240.0..=420.0)
                 .resizable(true)
                 .frame(side_frame)
                 .show(ctx, |ui| {
-                    if let Some(act) = self.library.show_sidebar(ui, &pal, self.lang) {
+                    if let Some(act) =
+                        self.widgets.show(ui, &pal, self.lang, active_snapshot.as_ref())
+                    {
                         pending_action = Some(act);
                     }
                 });

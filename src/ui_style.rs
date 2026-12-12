@@ -36,6 +36,12 @@ pub enum PickerAction {
         formula: String,
     },
     InsertSymbol(String),
+    LoadCustomEquation {
+        equation: String,
+        temp_c: Option<f64>,
+        pressure_atm: Option<f64>,
+        yield_pct: Option<f64>,
+    },
     OpenCommunity,
     OpenCreator,
 }

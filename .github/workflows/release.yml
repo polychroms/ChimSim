@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.6.0)'
+        description: 'Release tag (e.g. v0.7.0)'
         required: true
-        default: 'v0.6.0'
+        default: 'v0.7.0'
         type: string
 
 permissions:
@@ -903,6 +903,7 @@ jobs:
           Pure-Rust 2D flat scientific chemistry equation and experiment calculator powered by \`eframe\`/\`egui\`.
 
           ### Highlights
+          - **Custom Widgets Sidebar (Calculator)**: replaces the duplicate left Library rail with a customizable, auto-saved widget deck where users can add, edit, color-code, collapse, reorder, and delete their own **Data Tables** (key/value/unit), **Lab Notes**, **Quick Reagents** (with direct \`+R\` / \`+P\` buttons), **Checklists**, and **Pinned Reactions** (one-click \`Pin Rxn\` + \`Load into Calculator\`), persisted locally on Desktop and via \`localStorage\` on Web
           - Exact checked-rational formula, equation, ionic, and redox balancer
           - Mix Reactants and Custom Equation modes with limiting reagent, stoichiometry, ideal gas law, Hess's law \`ΔH°\` / \`ΔG°\`, and estimated aqueous \`ΔT\` & \`pH\`
           - 2D stoichiometry bar chart and reaction energy profile

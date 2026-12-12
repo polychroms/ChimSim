@@ -28,3 +28,4 @@ pub mod types;
 pub mod ui_library;
 pub mod ui_ptable;
 pub mod ui_style;
+pub mod ui_widgets;
