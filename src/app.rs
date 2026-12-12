@@ -3303,7 +3303,12 @@ impl ChimSimApp {
                 };
                 ui.label(RichText::new(foot_note).size(10.0).color(pal.muted));
             } else if !busy && !matches!(phase, LlmPhase::Error(_)) {
-                let prompt_hint = if backend == AiBackend::Server {
+                let prompt_hint = if is_web {
+                    lang.pick(
+                        "Hosted on ChimSim's GPU server (5 explanations / 24h per IP). For unlimited local GPU / CPU runs, use ChimSim Desktop (-ai).",
+                        "Rulează pe serverul GPU ChimSim (limită 5 explicații / 24h per IP). Pentru rulare locală nelimitată pe GPU / CPU, folosește ChimSim Desktop (-ai).",
+                    )
+                } else if backend == AiBackend::Server {
                     lang.pick(
                         "Using ChimSim GPU server (10 explanations / 24h per IP). Switch to Local anytime for unlimited offline runs.",
                         "Rulează pe serverul GPU ChimSim (limită 10 explicații / 24h per IP). Poți comuta la Local oricând pentru rulare nelimitată offline.",
