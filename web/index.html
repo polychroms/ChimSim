@@ -85,11 +85,6 @@
       gap: 8px;
       flex-wrap: nowrap;
     }
-    @media (max-width: 600px) {
-      .badge { display: none; }
-      .nav-links { gap: 4px; }
-      .nav-link { padding: 5px 8px; font-size: 13px; }
-    }
     .nav-link {
       padding: 6px 12px;
       border-radius: 6px;
@@ -98,6 +93,12 @@
       border: 1px solid transparent;
       white-space: nowrap;
       transition: border-color 0.15s, color 0.15s, background 0.15s;
+    }
+    @media (max-width: 600px) {
+      .wrap { padding: 0 14px; }
+      .badge { display: none; }
+      .nav-links { gap: 4px; }
+      .nav-link { padding: 5px 8px; font-size: 13px; }
     }
     .nav-link:hover {
       color: var(--text);
@@ -230,29 +231,8 @@
       color: var(--muted);
       font-size: 13.8px;
     }
-    .eq-sample {
-      margin-top: 28px;
-      background: var(--bg-card);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 14px 18px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 12px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 14px;
-    }
-    .eq-formula { color: var(--text); }
-    .eq-formula .arrow { color: var(--blue); padding: 0 6px; }
-    .eq-meta {
-      color: var(--green);
-      font-size: 12.5px;
-    }
     footer {
-      border-top: 1px solid var(--border);
-      padding: 20px 0 28px;
+      padding: 8px 0 28px;
       color: var(--muted);
       font-size: 13px;
     }
@@ -322,11 +302,6 @@
         <p>Web runs on the hosted GPU server (5/24h per IP). Desktop <code>-ai</code> lets you switch between hosted Server (10/24h) or unlimited offline local GGUF inference on GPU, NPU, or CPU.</p>
       </article>
     </section>
-
-    <div class="eq-sample" aria-label="Example reaction">
-      <span class="eq-formula">2 HCl<sub>(aq)</sub> + CaCO<sub>3(s)</sub> <span class="arrow">→</span> CaCl<sub>2(aq)</sub> + H<sub>2</sub>O<sub>(l)</sub> + CO<sub>2(g)</sub></span>
-      <span class="eq-meta">Mass conserved · Exothermic (ΔH° = -15.2 kJ/mol)</span>
-    </div>
   </main>
 
   <footer>
