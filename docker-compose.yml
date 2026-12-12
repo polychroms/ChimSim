@@ -41,7 +41,7 @@ services:
       - "8091:80"
     environment:
       AI_UPSTREAM: http://localai:8080
-      AI_MODEL: qwen2.5-0.5b-instruct-q4_k_m.gguf
+      AI_MODEL: chimsim-qwen2.5-0.5b-ro-q8_0.gguf
       DB_API_UPSTREAM: http://chimsim-api:8000
     networks:
       - chimsim_net

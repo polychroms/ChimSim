@@ -2078,10 +2078,8 @@ impl ChimSimApp {
                             .clicked()
                         {
                             self.lang = self.lang.toggle();
-                            if self.lang == Lang::Ro {
-                                self.llm.cancel();
+                            if !self.llm.is_busy() && !self.llm.output().is_empty() {
                                 self.llm.clear_output();
-                                self.show_ai_panel = false;
                             }
                             ctx.send_viewport_cmd(egui::ViewportCommand::Title(
                                 self.lang
@@ -2872,23 +2870,16 @@ impl ChimSimApp {
                     }
 
                     if AI_COMPILED {
-                        let ai_enabled = lang == Lang::En;
                         let ai_label = if self.show_ai_panel {
                             "AI 0.5B"
                         } else {
                             lang.pick("AI Explain", "Explică AI")
                         };
-                        let ai_btn = if ai_enabled {
-                            flat_button(ai_label, pal.accent, pal.accent_soft, pal.accent)
-                        } else {
-                            flat_button(ai_label, pal.muted, pal.panel_alt, pal.border)
-                        };
-                        let ai_resp = ui
-                            .add_enabled(ai_enabled, ai_btn)
-                            .on_hover_text("Generate a reaction description with local Qwen2.5-0.5B model")
-                            .on_disabled_hover_text(
-                                "Descrierea AI (0.5B) este dezactivată în română — comută la EN.",
-                            );
+                        let ai_btn = flat_button(ai_label, pal.accent, pal.accent_soft, pal.accent);
+                        let ai_resp = ui.add(ai_btn).on_hover_text(lang.pick(
+                            "Generate a reaction description with local ChimSim Qwen2.5-0.5B model",
+                            "Generează o descriere a reacției cu modelul local ChimSim Qwen2.5-0.5B",
+                        ));
                         if ai_resp.clicked() {
                             if self.show_ai_panel && !self.llm.is_busy() && self.llm.output().is_empty() {
                                 self.show_ai_panel = false;
@@ -3163,7 +3154,7 @@ impl ChimSimApp {
                         }
                     } else if has_eq {
                         let label = if !available {
-                            lang.pick("Download & Explain (~469 MB)", "Descarcă și explică (~469 MB)")
+                            lang.pick("Download & Explain (~379 MB)", "Descarcă și explică (~379 MB)")
                         } else if has_output {
                             lang.pick("Regenerate", "Regenerează")
                         } else {
@@ -3245,8 +3236,8 @@ impl ChimSimApp {
                     )
                 } else {
                     lang.pick(
-                        "Optional on-device 0.5B model (Apache-2.0, runs on GPU/accelerator via Vulkan or Metal with CPU fallback). Downloaded once from Hugging Face and cached — or set a local .gguf under Model.",
-                        "Model local opțional de 0.5B (Apache-2.0, rulează pe GPU/accelerator via Vulkan sau Metal, cu rezervă pe CPU). Se descarcă o singură dată de pe Hugging Face — sau alege un fișier .gguf local din Model.",
+                        "Optional on-device ChimSim 0.5B EN/RO model (runs on GPU/accelerator via Vulkan or Metal with CPU fallback). Downloaded once from physim.polychroms.dev and cached — or set a local .gguf under Model.",
+                        "Model local opțional ChimSim 0.5B RO/EN (rulează pe GPU/accelerator via Vulkan sau Metal, cu rezervă pe CPU). Se descarcă o singură dată de pe physim.polychroms.dev — sau alege un fișier .gguf local din Model.",
                     )
                 };
                 ui.label(RichText::new(prompt_hint).size(11.1).color(pal.muted));

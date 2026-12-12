@@ -3,7 +3,7 @@ set -eu
 
 OUT="/etc/nginx/conf.d/ai.inc"
 UPSTREAM="$(printf '%s' "${AI_UPSTREAM:-}" | sed 's:/*$::')"
-MODEL="${AI_MODEL:-qwen2.5-0.5b-instruct-q4_k_m.gguf}"
+MODEL="${AI_MODEL:-chimsim-qwen2.5-0.5b-ro-q8_0.gguf}"
 DB_UPSTREAM="$(printf '%s' "${DB_API_UPSTREAM:-}" | sed 's:/*$::')"
 
 validate_http_url() {
@@ -43,6 +43,13 @@ location = /api/ai/chat {
     proxy_buffering off;
 }
 EOF
+    # Pre-warm the configured model in LocalAI so it stays loaded on the GPU.
+    (
+        sleep 2
+        wget -q -O /dev/null --header="Content-Type: application/json" \
+            --post-data="{\"model\":\"${MODEL}\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":1}" \
+            "${UPSTREAM}/v1/chat/completions" >/dev/null 2>&1 || true
+    ) &
 else
     cat > "${OUT}" <<'EOF'
 location = /api/ai/status {

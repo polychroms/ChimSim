@@ -34,7 +34,7 @@ LABEL org.opencontainers.image.source="https://github.com/polychroms/ChimSim" \
       org.opencontainers.image.description="Pure-Rust 2D chemistry equation calculator compiled to WebAssembly"
 
 ENV AI_UPSTREAM="" \
-    AI_MODEL="qwen2.5-0.5b-instruct-q4_k_m.gguf" \
+    AI_MODEL="chimsim-qwen2.5-0.5b-ro-q8_0.gguf" \
     DB_API_UPSTREAM=""
 
 COPY nginx.conf /etc/nginx/conf.d/default.conf

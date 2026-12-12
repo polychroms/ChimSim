@@ -1,7 +1,7 @@
-//! Optional local in-process LLM backend powered by Qwen2.5-0.5B-Instruct (Q4_K_M GGUF)
-//! via `llama.cpp` (`llama-cpp-2`): prefers dedicated NPU/accelerator devices exposed by `ggml`,
-//! then discrete GPU, then integrated GPU (Vulkan on Linux/Windows, Metal on macOS), with
-//! automatic CPU fallback.
+//! Optional local in-process LLM backend powered by ChimSim's fine-tuned Qwen2.5-0.5B
+//! EN/RO model (Q4_K_M GGUF) via `llama.cpp` (`llama-cpp-2`): prefers dedicated NPU/accelerator
+//! devices exposed by `ggml`, then discrete GPU, then integrated GPU (Vulkan on Linux/Windows,
+//! Metal on macOS), with automatic CPU fallback.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -24,20 +24,20 @@ use llama_cpp_2::{list_llama_ggml_backend_devices, LlamaBackendDevice, LlamaBack
 
 use crate::i18n::Lang;
 
-pub const MODEL_LABEL: &str = "Qwen2.5-0.5B-Instruct (Q4_K_M, ~469 MB)";
-pub const MODEL_FILENAME: &str = "qwen2.5-0.5b-instruct-q4_k_m.gguf";
+pub const MODEL_LABEL: &str = "ChimSim Qwen2.5-0.5B EN/RO (Q4_K_M, ~379 MB)";
+pub const MODEL_FILENAME: &str = "chimsim-qwen2.5-0.5b-ro-q4_k_m.gguf";
 pub const TOKENIZER_FILENAME: &str = "qwen2.5-0.5b-tokenizer.json";
-pub const MODEL_URL: &str = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf";
-pub const MODEL_APPROX_BYTES: u64 = 491_400_032;
+pub const MODEL_URL: &str = "https://physim.polychroms.dev/webdav/chimsim-qwen2.5-0.5b-ro-q4_k_m.gguf";
+pub const MODEL_APPROX_BYTES: u64 = 397_807_584;
 
-const DEFAULT_DISPLAY_MODEL: &str = "Qwen2.5-0.5B-Instruct (Q4_K_M)";
+const DEFAULT_DISPLAY_MODEL: &str = "ChimSim Qwen2.5-0.5B EN/RO (Q4_K_M)";
 const MIN_VALID_FILE_BYTES: u64 = 1024;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const PROGRESS_EMIT_STEP_BYTES: u64 = 256 * 1024;
 const HTTP_TIMEOUT_SECS: u64 = 30;
 const MAX_REDIRECTS: u32 = 10;
 
-const MAX_TOKENS: usize = 220;
+const MAX_TOKENS: usize = 280;
 const MAX_CTX_TOKENS: usize = 2048;
 const BATCH_TOKENS: usize = 512;
 const ALL_GPU_LAYERS: u32 = 999;

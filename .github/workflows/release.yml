@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.7.0)'
+        description: 'Release tag (e.g. v0.8.0)'
         required: true
-        default: 'v0.7.0'
+        default: 'v0.8.0'
         type: string
 
 permissions:
@@ -916,7 +916,7 @@ jobs:
           - Full English / Romanian (\`EN\` / \`RO\`) toggle and Dark / Light themes
 
           ### Optional Local AI Assistant
-          ChimSim supports optional in-process **Qwen2.5-0.5B-Instruct** (\`Q4_K_M\`, ~469 MB, Apache-2.0) powered by \`llama.cpp\` (English mode only) — automatically accelerated via **Vulkan** on Linux/Windows GPUs and **Metal** on macOS (preferring \`ggml\` accelerator/NPU, then discrete GPU, then integrated GPU, with CPU fallback). Downloaded once on demand from Hugging Face and cached locally, or point to any custom offline \`.gguf\` model.
+          ChimSim uses our fine-tuned **ChimSim Qwen2.5-0.5B EN/RO** (\`Q4_K_M\`, ~379 MB) in-process via \`llama.cpp\` across both **English** and **Romanian** modes — automatically accelerated via **Vulkan** on Linux/Windows GPUs and **Metal** on macOS (preferring \`ggml\` accelerator/NPU, then discrete GPU, then integrated GPU, with CPU fallback). Downloaded once on demand from \`https://physim.polychroms.dev/webdav/chimsim-qwen2.5-0.5b-ro-q4_k_m.gguf\` and cached locally, or point to any custom offline \`.gguf\` model.
 
           ### Assets (\`-ai\` with GPU-accelerated \`llama.cpp\`, \`-no-ai\` lightweight pure-Rust build)
           - **Linux (\`x86_64\` / \`aarch64\`)**:
