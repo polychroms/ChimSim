@@ -392,13 +392,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          bash .github/release_notes.sh "${TAG}" "${VERSION}" notes.md
           for attempt in 1 2 3 4 5; do
             if gh release view "${TAG}" >/dev/null 2>&1; then
               if gh release upload "${TAG}" release-out/* --clobber; then exit 0; fi
             elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-              if gh release create "${TAG}" --target "${GITHUB_SHA}" --title "ChimSim ${TAG}" --notes "Publishing build artifacts for ${TAG}..." release-out/*; then exit 0; fi
+              if gh release create "${TAG}" --target "${GITHUB_SHA}" --title "ChimSim ${TAG}" --notes-file notes.md release-out/*; then exit 0; fi
             else
-              if gh release create "${TAG}" --title "ChimSim ${TAG}" --notes "Publishing build artifacts for ${TAG}..." release-out/*; then exit 0; fi
+              if gh release create "${TAG}" --title "ChimSim ${TAG}" --notes-file notes.md release-out/*; then exit 0; fi
             fi
             sleep $((attempt * 2))
           done
@@ -670,13 +671,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          bash .github/release_notes.sh "${TAG}" "${VERSION}" notes.md
           for attempt in 1 2 3 4 5; do
             if gh release view "${TAG}" >/dev/null 2>&1; then
               if gh release upload "${TAG}" release-out/* --clobber; then exit 0; fi
             elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-              if gh release create "${TAG}" --target "${GITHUB_SHA}" --title "ChimSim ${TAG}" --notes "Publishing build artifacts for ${TAG}..." release-out/*; then exit 0; fi
+              if gh release create "${TAG}" --target "${GITHUB_SHA}" --title "ChimSim ${TAG}" --notes-file notes.md release-out/*; then exit 0; fi
             else
-              if gh release create "${TAG}" --title "ChimSim ${TAG}" --notes "Publishing build artifacts for ${TAG}..." release-out/*; then exit 0; fi
+              if gh release create "${TAG}" --title "ChimSim ${TAG}" --notes-file notes.md release-out/*; then exit 0; fi
             fi
             sleep $((attempt * 2))
           done
@@ -837,13 +839,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          bash .github/release_notes.sh "${TAG}" "${VERSION}" notes.md
           for attempt in 1 2 3 4 5; do
             if gh release view "${TAG}" >/dev/null 2>&1; then
               if gh release upload "${TAG}" release-out/* --clobber; then exit 0; fi
             elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-              if gh release create "${TAG}" --target "${GITHUB_SHA}" --title "ChimSim ${TAG}" --notes "Publishing build artifacts for ${TAG}..." release-out/*; then exit 0; fi
+              if gh release create "${TAG}" --target "${GITHUB_SHA}" --title "ChimSim ${TAG}" --notes-file notes.md release-out/*; then exit 0; fi
             else
-              if gh release create "${TAG}" --title "ChimSim ${TAG}" --notes "Publishing build artifacts for ${TAG}..." release-out/*; then exit 0; fi
+              if gh release create "${TAG}" --title "ChimSim ${TAG}" --notes-file notes.md release-out/*; then exit 0; fi
             fi
             sleep $((attempt * 2))
           done
@@ -855,6 +858,19 @@ jobs:
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout repository (SHA-256)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${GITHUB_REF}"
+          git fetch --tags --depth=1 origin
+          git checkout --force FETCH_HEAD
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+
       - name: Resolve version metadata
         shell: bash
         env:
@@ -897,43 +913,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          cat <<EOF > notes.md
-          ## ChimSim ${TAG}
-
-          Pure-Rust 2D flat scientific chemistry equation and experiment calculator powered by \`eframe\`/\`egui\`.
-
-          ### Highlights
-          - **Custom Widgets Sidebar (Calculator)**: replaces the duplicate left Library rail with a customizable, auto-saved widget deck where users can add, edit, color-code, collapse, reorder, and delete their own **Data Tables** (key/value/unit), **Lab Notes**, **Quick Reagents** (with direct \`+R\` / \`+P\` buttons), **Checklists**, and **Pinned Reactions** (one-click \`Pin Rxn\` + \`Load into Calculator\`), persisted locally on Desktop and via \`localStorage\` on Web
-          - Exact checked-rational formula, equation, ionic, and redox balancer
-          - Mix Reactants and Custom Equation modes with limiting reagent, stoichiometry, ideal gas law, Hess's law \`ΔH°\` / \`ΔG°\`, and estimated aqueous \`ΔT\` & \`pH\`
-          - 2D stoichiometry bar chart and reaction energy profile
-          - Interactive 118-element Periodic Table with 9 heatmap modes and dockable compact picker
-          - **10,868 uniquely balanced reaction presets** across all 14 categories with a compact **Library-style sortable table** (\`Equation\`, \`Name\`, \`Category\`, \`Conditions\`, \`ΔH°\`), right-side detail inspector, full \`EN\` / \`RO\` localization, and fast indexed matching
-          - **User-Generated Reactions & Substances (PostgreSQL)**: signed-in users can create and share both custom solutions/substances AND custom uniquely-balanced reaction presets (shared **50 / 24h** per-account quota, synced automatically on Web and on-demand on Desktop via \`https://chimsim.polychroms.dev\`)
-          - 1,220 built-in substances and stock solutions (+11,396 seeded in PostgreSQL)
-          - **Sortable Library Columns**: click any Library or Reactions column header to toggle ascending / descending organization
-          - 4 utility tools: Molar Mass & composition bar, Solution Prep, \`C1·V1 = C2·V2\` Dilution, and Empirical/Molecular Formula
-          - Full English / Romanian (\`EN\` / \`RO\`) toggle and Dark / Light themes
-
-          ### Optional Local or Server AI Assistant
-          - **Desktop (\`-ai\` packages only)**: choose directly in the AI panel between **Local** (\`ChimSim Qwen2.5-0.5B EN/RO\` \`Q4_K_M\`, ~379 MB from \`physim.polychroms.dev\`, unlimited offline via Vulkan/Metal/NPU with CPU fallback) or **Server (10/day)** (uses ChimSim's hosted RTX 4060 Ti \`q8_0\` backend without downloading weights, enforced to **10 explanations / 24h**). Full **English** and **Romanian** explanations enabled.
-          - **Web (\`https://chimsim.polychroms.dev\`)**: runs on the hosted GPU server with an enforced **5 explanations / 24h** limit.
-
-          ### Assets (\`-ai\` with GPU-accelerated \`llama.cpp\`, \`-no-ai\` lightweight pure-Rust build)
-          - **Linux (\`x86_64\` / \`aarch64\`)**:
-            - AppImage: \`ChimSim-${TAG}-linux-{x86_64,aarch64}-{ai,no-ai}.AppImage\`
-            - Debian / Ubuntu / Mint / Pop!\_OS: \`chimsim_${VERSION}_{amd64,arm64}-{ai,no-ai}.deb\`
-            - Fedora / RHEL / openSUSE: \`chimsim-${VERSION}-1.{x86_64,aarch64}-{ai,no-ai}.rpm\`
-            - Arch / CachyOS / Manjaro / EndeavourOS: \`chimsim-${VERSION}-1-{x86_64,aarch64}-{ai,no-ai}.pkg.tar.zst\`
-            - Generic tarball (with \`install.sh\`): \`ChimSim-${TAG}-linux-{x86_64,aarch64}-{ai,no-ai}.tar.gz\`
-          - **Windows (\`x86_64\`)**: \`ChimSim-${TAG}-windows-x86_64-{ai,no-ai}-setup.exe\`, \`ChimSim-${TAG}-windows-x86_64-{ai,no-ai}.zip\`
-          - **macOS**: \`ChimSim-${TAG}-macos-{arm64,x86_64}-{ai,no-ai}.dmg\`
-          - **Checksums**: \`SHA256SUMS.txt\`
-
-          ### Notes
-          - If AppImageLauncher interferes on Linux, run with \`APPIMAGELAUNCHER_DISABLE=1\`.
-          - macOS builds are ad-hoc signed; after dragging \`ChimSim.app\` to \`/Applications\`, run \`xattr -cr /Applications/ChimSim.app\` if Gatekeeper blocks launch.
-          EOF
+          bash .github/release_notes.sh "${TAG}" "${VERSION}" notes.md
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --title "ChimSim ${TAG}" --notes-file notes.md
