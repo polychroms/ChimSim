@@ -589,11 +589,15 @@ impl WidgetBoardState {
         let mut remove_idx: Option<usize> = None;
         let count = self.widgets.len();
 
+        let panel_w = ui.available_width();
         ScrollArea::vertical()
             .id_salt("custom_widgets_scroll")
+            .max_width(panel_w)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
+                // Reserve card margin (16px) + subtle scrollbar clearance (8px) so nothing clips.
+                let card_inner_w = (panel_w - 24.0).max(150.0);
                 for idx in 0..count {
                     let wid = self.widgets[idx].id;
                     let is_editing = self.editing_id == Some(wid);
@@ -615,19 +619,14 @@ impl WidgetBoardState {
                         ..Default::default()
                     }
                     .show(ui, |ui| {
-                        ui.set_width((ui.available_width() - 2.0).max(160.0));
+                        ui.set_width(card_inner_w);
+                        ui.set_max_width(card_inner_w);
                         let w = &mut self.widgets[idx];
 
                         // Widget header bar
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
-                            let chev = if w.collapsed { "▸" } else { "▾" };
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new(chev).size(11.0).color(pal.muted))
-                                        .frame(false)
-                                        .min_size(Vec2::new(14.0, 18.0)),
-                                )
+                            if collapse_triangle_btn(ui, w.collapsed, pal.muted)
                                 .on_hover_text(lang.pick("Collapse / expand", "Restrânge / extinde"))
                                 .clicked()
                             {
@@ -636,11 +635,11 @@ impl WidgetBoardState {
                             }
 
                             if is_editing {
-                                let title_w = (ui.available_width() - 92.0).max(60.0);
+                                let title_w = (ui.available_width() - 108.0).max(52.0);
                                 if ui
-                                    .add(
+                                    .add_sized(
+                                        [title_w, 20.0],
                                         TextEdit::singleline(&mut w.title)
-                                            .desired_width(title_w)
                                             .font(FontId::proportional(11.5)),
                                     )
                                     .changed()
@@ -700,7 +699,11 @@ impl WidgetBoardState {
                                         dirty = true;
                                     }
                                 }
-                                let edit_lbl = if is_editing { "✓" } else { "✎" };
+                                let edit_lbl = if is_editing {
+                                    lang.pick("Done", "OK")
+                                } else {
+                                    lang.pick("Edit", "Ed.")
+                                };
                                 let edit_col = if is_editing { pal.ok } else { pal.muted };
                                 if tiny_icon_btn(ui, edit_lbl, edit_col)
                                     .on_hover_text(if is_editing {
@@ -772,13 +775,39 @@ fn add_type_chip(ui: &mut Ui, pal: &Palette, dot_col: Color32, label: &str, enab
     ui.add_enabled(enabled, btn).clicked()
 }
 
+fn collapse_triangle_btn(ui: &mut Ui, collapsed: bool, color: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(14.0, 16.0), Sense::click());
+    let c = rect.center();
+    let pts = if collapsed {
+        vec![
+            Pos2::new(c.x - 2.5, c.y - 4.0),
+            Pos2::new(c.x + 3.5, c.y),
+            Pos2::new(c.x - 2.5, c.y + 4.0),
+        ]
+    } else {
+        vec![
+            Pos2::new(c.x - 4.0, c.y - 2.5),
+            Pos2::new(c.x + 4.0, c.y - 2.5),
+            Pos2::new(c.x, c.y + 3.5),
+        ]
+    };
+    let fill = if resp.hovered() {
+        blend(color, Color32::WHITE, 0.35)
+    } else {
+        color
+    };
+    ui.painter()
+        .add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn tiny_icon_btn(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(text).size(10.8).color(color))
+        egui::Button::new(RichText::new(text).size(10.5).color(color))
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
             .corner_radius(CornerRadius::same(2))
-            .min_size(Vec2::new(16.0, 17.0)),
+            .min_size(Vec2::new(15.0, 17.0)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -809,15 +838,15 @@ fn draw_widget_body(
                     if editing {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
-                            let avail = (ui.available_width() - 22.0).max(120.0);
-                            let kw = (avail * 0.44).max(48.0);
-                            let vw = (avail * 0.34).max(38.0);
-                            let uw = (avail - kw - vw - 6.0).max(28.0);
+                            let avail = (ui.available_width() - 29.0).max(110.0);
+                            let kw = (avail * 0.44).floor();
+                            let vw = (avail * 0.34).floor();
+                            let uw = (avail - kw - vw).max(26.0);
                             if ui
-                                .add(
+                                .add_sized(
+                                    [kw, 20.0],
                                     TextEdit::singleline(&mut row.key)
                                         .id_salt(("dt_k", wid, i))
-                                        .desired_width(kw)
                                         .font(FontId::proportional(10.8)),
                                 )
                                 .changed()
@@ -825,10 +854,10 @@ fn draw_widget_body(
                                 dirty = true;
                             }
                             if ui
-                                .add(
+                                .add_sized(
+                                    [vw, 20.0],
                                     TextEdit::singleline(&mut row.value)
                                         .id_salt(("dt_v", wid, i))
-                                        .desired_width(vw)
                                         .font(FontId::monospace(10.5)),
                                 )
                                 .changed()
@@ -836,10 +865,10 @@ fn draw_widget_body(
                                 dirty = true;
                             }
                             if ui
-                                .add(
+                                .add_sized(
+                                    [uw, 20.0],
                                     TextEdit::singleline(&mut row.unit)
                                         .id_salt(("dt_u", wid, i))
-                                        .desired_width(uw)
                                         .hint_text(lang.pick("unit", "u."))
                                         .font(FontId::monospace(10.2)),
                                 )
@@ -847,7 +876,10 @@ fn draw_widget_body(
                             {
                                 dirty = true;
                             }
-                            if ui.small_button("×").clicked() {
+                            if ui
+                                .add_sized([20.0, 20.0], egui::Button::new("×"))
+                                .clicked()
+                            {
                                 del_row = Some(i);
                             }
                         });
@@ -905,28 +937,29 @@ fn draw_widget_body(
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    let avail = (ui.available_width() - 26.0).max(120.0);
-                    let kw = (avail * 0.44).max(48.0);
-                    let vw = (avail * 0.34).max(38.0);
-                    let uw = (avail - kw - vw - 6.0).max(26.0);
-                    let r1 = ui.add(
+                    // 3 inputs + 1 button (20px) + 3 gaps (9px) = avail + 29px
+                    let avail = (ui.available_width() - 29.0).max(110.0);
+                    let kw = (avail * 0.44).floor();
+                    let vw = (avail * 0.34).floor();
+                    let uw = (avail - kw - vw).max(26.0);
+                    let r1 = ui.add_sized(
+                        [kw, 20.0],
                         TextEdit::singleline(&mut draft.data_key)
                             .id_salt(("dt_ak", wid))
-                            .desired_width(kw)
                             .hint_text(lang.pick("Label", "Nume"))
                             .font(FontId::proportional(10.5)),
                     );
-                    let r2 = ui.add(
+                    let r2 = ui.add_sized(
+                        [vw, 20.0],
                         TextEdit::singleline(&mut draft.data_val)
                             .id_salt(("dt_av", wid))
-                            .desired_width(vw)
                             .hint_text(lang.pick("Value", "Val."))
                             .font(FontId::monospace(10.5)),
                     );
-                    let r3 = ui.add(
+                    let r3 = ui.add_sized(
+                        [uw, 20.0],
                         TextEdit::singleline(&mut draft.data_unit)
                             .id_salt(("dt_au", wid))
-                            .desired_width(uw)
                             .hint_text(lang.pick("Unit", "U.M."))
                             .font(FontId::monospace(10.2)),
                     );
@@ -953,11 +986,10 @@ fn draw_widget_body(
         }
 
         WidgetKind::Notes { text } => {
-            let resp = ui.add(
+            let resp = ui.add_sized(
+                [ui.available_width(), 58.0],
                 TextEdit::multiline(text)
                     .id_salt(("w_notes", wid))
-                    .desired_width(ui.available_width())
-                    .desired_rows(3)
                     .font(FontId::proportional(11.0))
                     .hint_text(lang.pick(
                         "Write observations, custom constants, steps...",
@@ -1110,28 +1142,29 @@ fn draw_widget_body(
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    let avail = (ui.available_width() - 26.0).max(120.0);
-                    let fw = (avail * 0.52).max(60.0);
-                    let mw = (avail * 0.22).max(32.0);
-                    let lw = (avail - fw - mw - 6.0).max(28.0);
-                    let r1 = ui.add(
+                    // 3 inputs + 1 button (20px) + 3 gaps (9px) = avail + 29px
+                    let avail = (ui.available_width() - 29.0).max(110.0);
+                    let fw = (avail * 0.48).floor();
+                    let mw = (avail * 0.20).floor();
+                    let lw = (avail - fw - mw).max(28.0);
+                    let r1 = ui.add_sized(
+                        [fw, 20.0],
                         TextEdit::singleline(&mut draft.reagent_spec)
                             .id_salt(("rg_f", wid))
-                            .desired_width(fw)
                             .hint_text("CuSO4(aq)")
                             .font(FontId::monospace(10.5)),
                     );
-                    let r2 = ui.add(
+                    let r2 = ui.add_sized(
+                        [mw, 20.0],
                         TextEdit::singleline(&mut draft.reagent_molarity)
                             .id_salt(("rg_m", wid))
-                            .desired_width(mw)
                             .hint_text("M")
                             .font(FontId::monospace(10.2)),
                     );
-                    let r3 = ui.add(
+                    let r3 = ui.add_sized(
+                        [lw, 20.0],
                         TextEdit::singleline(&mut draft.reagent_label)
                             .id_salt(("rg_l", wid))
-                            .desired_width(lw)
                             .hint_text(lang.pick("Note", "Notă"))
                             .font(FontId::proportional(10.2)),
                     );
@@ -1181,19 +1214,19 @@ fn draw_widget_body(
                         dirty = true;
                     }
                     if editing {
-                        let w = (ui.available_width() - 24.0).max(80.0);
+                        let w = (ui.available_width() - 26.0).max(70.0);
                         if ui
-                            .add(
+                            .add_sized(
+                                [w, 20.0],
                                 TextEdit::singleline(&mut item.text)
                                     .id_salt(("ck_t", wid, i))
-                                    .desired_width(w)
                                     .font(FontId::proportional(10.8)),
                             )
                             .changed()
                         {
                             dirty = true;
                         }
-                        if ui.small_button("×").clicked() {
+                        if ui.add_sized([20.0, 20.0], egui::Button::new("×")).clicked() {
                             del_idx = Some(i);
                         }
                     } else {
@@ -1215,11 +1248,11 @@ fn draw_widget_body(
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    let w = (ui.available_width() - 26.0).max(90.0);
-                    let resp = ui.add(
+                    let w = (ui.available_width() - 23.0).max(80.0);
+                    let resp = ui.add_sized(
+                        [w, 20.0],
                         TextEdit::singleline(&mut draft.check_text)
                             .id_salt(("ck_add", wid))
-                            .desired_width(w)
                             .hint_text(lang.pick("Add step...", "Adaugă pas..."))
                             .font(FontId::proportional(10.5)),
                     );
@@ -1256,10 +1289,10 @@ fn draw_widget_body(
                         .color(pal.muted),
                 );
                 if ui
-                    .add(
+                    .add_sized(
+                        [ui.available_width(), 20.0],
                         TextEdit::singleline(equation)
                             .id_salt(("pr_eq", wid))
-                            .desired_width(ui.available_width())
                             .hint_text("2 H2(g) + O2(g) -> 2 H2O(l)")
                             .font(FontId::monospace(10.5)),
                     )
@@ -1274,10 +1307,10 @@ fn draw_widget_body(
                         .color(pal.muted),
                 );
                 if ui
-                    .add(
+                    .add_sized(
+                        [ui.available_width(), 20.0],
                         TextEdit::singleline(note)
                             .id_salt(("pr_nt", wid))
-                            .desired_width(ui.available_width())
                             .hint_text(lang.pick("Optional note...", "Notă opțională..."))
                             .font(FontId::proportional(10.5)),
                     )
@@ -1296,7 +1329,7 @@ fn draw_widget_body(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let eq_disp = if equation.trim().is_empty() {
-                        lang.pick("(empty equation — click ✎)", "(ecuație goală — click ✎)")
+                        lang.pick("(empty equation — click Edit)", "(ecuație goală — click Ed.)")
                     } else {
                         equation.as_str()
                     };
