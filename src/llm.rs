@@ -21,7 +21,9 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::{list_llama_ggml_backend_devices, LlamaBackendDevice, LlamaBackendDeviceType};
+use serde::{Deserialize, Serialize};
 
+use crate::community::DEFAULT_NATIVE_SERVER_URL;
 use crate::i18n::Lang;
 
 pub const MODEL_LABEL: &str = "ChimSim Qwen2.5-0.5B EN/RO (Q4_K_M, ~379 MB)";
@@ -37,7 +39,7 @@ const PROGRESS_EMIT_STEP_BYTES: u64 = 256 * 1024;
 const HTTP_TIMEOUT_SECS: u64 = 30;
 const MAX_REDIRECTS: u32 = 10;
 
-const MAX_TOKENS: usize = 280;
+const MAX_TOKENS: usize = 420;
 const MAX_CTX_TOKENS: usize = 2048;
 const BATCH_TOKENS: usize = 512;
 const ALL_GPU_LAYERS: u32 = 999;
@@ -82,6 +84,13 @@ pub struct ReactionPromptInput {
     pub lang: Lang,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AiBackend {
+    #[default]
+    Local,
+    Server,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LlmPhase {
     NotDownloaded,
@@ -109,6 +118,16 @@ enum WorkerCmd {
         input: ReactionPromptInput,
         repaint: eframe::egui::Context,
     },
+    ExplainServer {
+        job_id: u64,
+        server_url: String,
+        input: ReactionPromptInput,
+        repaint: eframe::egui::Context,
+    },
+    ProbeQuota {
+        server_url: String,
+        repaint: eframe::egui::Context,
+    },
     Unload {
         ack: Option<SyncSender<()>>,
     },
@@ -124,6 +143,11 @@ enum WorkerEvent {
         loaded: bool,
         gguf_path: PathBuf,
         device_label: String,
+    },
+    Quota {
+        used: usize,
+        limit: usize,
+        model: Option<String>,
     },
     Unloaded {
         min_job_id: u64,
@@ -178,6 +202,11 @@ enum TaskOutcome {
 pub struct LlmManager {
     cache_dir: PathBuf,
     custom_gguf: String,
+    backend: AiBackend,
+    server_url: String,
+    server_model: Option<String>,
+    server_quota: Option<(usize, usize)>,
+    quota_probed: bool,
     model_label: String,
     phase: LlmPhase,
     output: String,
@@ -203,9 +232,18 @@ impl LlmManager {
         } else {
             LlmPhase::NotDownloaded
         };
+        let server_url = std::env::var("CHIMSIM_SERVER_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_NATIVE_SERVER_URL.to_owned());
         Self {
             cache_dir,
             custom_gguf: String::new(),
+            backend: AiBackend::Local,
+            server_url,
+            server_model: None,
+            server_quota: None,
+            quota_probed: false,
             model_label: DEFAULT_DISPLAY_MODEL.to_string(),
             phase: initial_phase,
             output: String::new(),
@@ -225,10 +263,56 @@ impl LlmManager {
     }
 
     pub fn display_model(&self) -> &str {
-        &self.model_label
+        match self.backend {
+            AiBackend::Local => &self.model_label,
+            AiBackend::Server => self
+                .server_model
+                .as_deref()
+                .unwrap_or("chimsim-qwen2.5-0.5b-ro-q8_0.gguf (Server GPU)"),
+        }
     }
 
-    pub fn ensure_probed(&mut self, _repaint: &eframe::egui::Context) {}
+    pub fn backend(&self) -> AiBackend {
+        self.backend
+    }
+
+    pub fn set_backend(&mut self, backend: AiBackend, repaint: &eframe::egui::Context) {
+        if self.backend == backend || self.is_busy() {
+            return;
+        }
+        self.backend = backend;
+        self.phase = self.idle_phase();
+        if backend == AiBackend::Server && !self.quota_probed {
+            self.quota_probed = true;
+            let _ = self.send_cmd(WorkerCmd::ProbeQuota {
+                server_url: self.server_url.clone(),
+                repaint: repaint.clone(),
+            });
+        }
+    }
+
+    pub fn set_server_url(&mut self, url: String) {
+        let trimmed = url.trim().trim_end_matches('/').to_owned();
+        if !trimmed.is_empty() && trimmed != self.server_url {
+            self.server_url = trimmed;
+            self.quota_probed = false;
+            self.server_quota = None;
+        }
+    }
+
+    pub fn server_quota(&self) -> Option<(usize, usize)> {
+        self.server_quota
+    }
+
+    pub fn ensure_probed(&mut self, repaint: &eframe::egui::Context) {
+        if self.backend == AiBackend::Server && !self.quota_probed && !self.is_busy() {
+            self.quota_probed = true;
+            let _ = self.send_cmd(WorkerCmd::ProbeQuota {
+                server_url: self.server_url.clone(),
+                repaint: repaint.clone(),
+            });
+        }
+    }
 
     pub fn default_model_path(&self) -> PathBuf {
         self.cache_dir.join(MODEL_FILENAME)
@@ -251,6 +335,9 @@ impl LlmManager {
     }
 
     pub fn is_model_available(&self) -> bool {
+        if self.backend == AiBackend::Server {
+            return true;
+        }
         let trimmed = self.custom_gguf.trim();
         if trimmed.is_empty() {
             has_default_files(&self.cache_dir)
@@ -314,10 +401,30 @@ impl LlmManager {
     }
 
     /// Download (if needed and using default path), load (cached on the accelerator/RAM across calls),
-    /// and stream a crisp 3-5 sentence explanation grounded in `input`.
+    /// or send to ChimSim's GPU server when `AiBackend::Server` is selected.
     pub fn explain(&mut self, input: ReactionPromptInput, repaint: eframe::egui::Context) {
         self.poll();
         if self.is_busy() {
+            return;
+        }
+
+        if self.backend == AiBackend::Server {
+            self.cancel.store(false, Ordering::SeqCst);
+            self.output.clear();
+            self.active_job = self.active_job.wrapping_add(1);
+            let job_id = self.active_job;
+            self.phase = LlmPhase::Generating { tokens: 0 };
+            repaint.request_repaint();
+
+            let cmd = WorkerCmd::ExplainServer {
+                job_id,
+                server_url: self.server_url.clone(),
+                input,
+                repaint,
+            };
+            if let Err(err) = self.send_cmd(cmd) {
+                self.phase = LlmPhase::Error(err);
+            }
             return;
         }
 
@@ -451,12 +558,20 @@ impl LlmManager {
                     self.loaded = loaded;
                     self.loaded_path = if loaded { Some(gguf_path) } else { None };
                     self.model_label = if loaded {
-                        format!("Qwen2.5-0.5B-Instruct ({device_label})")
+                        format!("ChimSim Qwen2.5-0.5B EN/RO ({device_label})")
                     } else {
                         DEFAULT_DISPLAY_MODEL.to_string()
                     };
                     if job_id != self.active_job && !self.is_busy() {
                         self.phase = self.idle_phase();
+                    }
+                }
+                WorkerEvent::Quota { used, limit, model } => {
+                    if limit > 0 {
+                        self.server_quota = Some((used, limit));
+                    }
+                    if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                        self.server_model = Some(format!("{m} (Server GPU)"));
                     }
                 }
                 WorkerEvent::Unloaded { min_job_id } => {
@@ -586,6 +701,24 @@ fn worker_loop(
                 );
                 emit_outcome(job_id, res, &ev_tx, &repaint);
             }
+            WorkerCmd::ExplainServer {
+                job_id,
+                server_url,
+                input,
+                repaint,
+            } => {
+                last_job_id = job_id;
+                let res = run_server_explain(&server_url, &input, job_id, &cancel, &ev_tx, &repaint);
+                emit_outcome(job_id, res, &ev_tx, &repaint);
+            }
+            WorkerCmd::ProbeQuota {
+                server_url,
+                repaint,
+            } => {
+                if let Some((used, limit, model)) = run_probe_quota(&server_url) {
+                    emit_event(&ev_tx, &repaint, WorkerEvent::Quota { used, limit, model });
+                }
+            }
             WorkerCmd::Unload { ack } => {
                 loaded = None;
                 let _ = ev_tx.send(WorkerEvent::Unloaded {
@@ -615,6 +748,183 @@ fn emit_outcome(
         Err(message) => WorkerEvent::Error { job_id, message },
     };
     emit_event(ev_tx, repaint, event);
+}
+
+#[derive(Serialize)]
+struct ServerChatMessage<'a> {
+    role: &'a str,
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct ServerChatRequest<'a> {
+    messages: [ServerChatMessage<'a>; 2],
+    max_tokens: u32,
+    temperature: f32,
+    top_p: f32,
+    stream: bool,
+}
+
+#[derive(Deserialize)]
+struct ServerQuotaPayload {
+    #[serde(default)]
+    used: usize,
+    #[serde(default)]
+    limit: usize,
+    #[serde(default)]
+    model: String,
+}
+
+#[derive(Deserialize)]
+struct ServerChatChoiceMsg {
+    #[serde(default)]
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct ServerChatChoice {
+    message: ServerChatChoiceMsg,
+}
+
+#[derive(Deserialize)]
+struct ServerChatResponse {
+    #[serde(default)]
+    choices: Vec<ServerChatChoice>,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    quota: Option<ServerQuotaPayload>,
+}
+
+fn build_server_agent(timeout_secs: u64) -> ureq::Agent {
+    let timeout = Some(Duration::from_secs(timeout_secs));
+    ureq::Agent::config_builder()
+        .max_redirects(5)
+        .timeout_resolve(timeout)
+        .timeout_connect(timeout)
+        .timeout_send_request(timeout)
+        .timeout_recv_response(timeout)
+        .timeout_per_read(timeout)
+        .http_status_as_error(false)
+        .user_agent(concat!("ChimSim/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into()
+}
+
+fn server_endpoint(server_url: &str, path: &str) -> Result<String, String> {
+    let base = server_url.trim().trim_end_matches('/');
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        return Err(format!("Invalid server URL '{base}'."));
+    }
+    Ok(format!("{base}{path}"))
+}
+
+fn run_probe_quota(server_url: &str) -> Option<(usize, usize, Option<String>)> {
+    let url = server_endpoint(server_url, "/api/ai/quota?scope=desktop").ok()?;
+    let mut resp = build_server_agent(10).get(&url).call().ok()?;
+    let body = resp.body_mut().read_to_string().ok()?;
+    let q: ServerQuotaPayload = serde_json::from_str(&body).ok()?;
+    if q.limit == 0 {
+        return None;
+    }
+    let model = (!q.model.trim().is_empty()).then(|| q.model.trim().to_owned());
+    Some((q.used, q.limit, model))
+}
+
+fn run_server_explain(
+    server_url: &str,
+    input: &ReactionPromptInput,
+    job_id: u64,
+    cancel: &AtomicBool,
+    ev_tx: &Sender<WorkerEvent>,
+    repaint: &eframe::egui::Context,
+) -> Result<TaskOutcome, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(TaskOutcome::Cancelled);
+    }
+    let url = server_endpoint(server_url, "/api/ai/desktop/chat")?;
+    let (system, user) = build_messages(input);
+    let req_body = serde_json::to_string(&ServerChatRequest {
+        messages: [
+            ServerChatMessage { role: "system", content: system },
+            ServerChatMessage { role: "user", content: &user },
+        ],
+        max_tokens: MAX_TOKENS as u32,
+        temperature: TEMPERATURE,
+        top_p: TOP_P,
+        stream: false,
+    })
+    .map_err(|e| e.to_string())?;
+
+    let mut resp = build_server_agent(180)
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .send(req_body)
+        .map_err(|err| format!("Server AI request failed: {err}"))?;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(TaskOutcome::Cancelled);
+    }
+
+    let status = resp.status().as_u16();
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| format!("Failed to read server AI response: {err}"))?;
+
+    if status >= 400 {
+        let detail = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| format!("Server AI HTTP {status}: {}", body.trim()));
+        if status == 429 {
+            emit_event(
+                ev_tx,
+                repaint,
+                WorkerEvent::Quota {
+                    used: 10,
+                    limit: 10,
+                    model: None,
+                },
+            );
+        }
+        return Err(detail);
+    }
+
+    let parsed: ServerChatResponse =
+        serde_json::from_str(&body).map_err(|err| format!("Invalid server AI JSON: {err}"))?;
+    if let Some(q) = parsed.quota.filter(|q| q.limit > 0) {
+        let m = (!q.model.trim().is_empty())
+            .then(|| q.model)
+            .or_else(|| (!parsed.model.trim().is_empty()).then_some(parsed.model.clone()));
+        emit_event(
+            ev_tx,
+            repaint,
+            WorkerEvent::Quota {
+                used: q.used,
+                limit: q.limit,
+                model: m,
+            },
+        );
+    }
+    let text = parsed
+        .choices
+        .into_iter()
+        .next()
+        .map(|c| c.message.content.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Server AI returned an empty explanation.".to_owned())?;
+    let tok_est = text.split_whitespace().count().max(1);
+    emit_event(
+        ev_tx,
+        repaint,
+        WorkerEvent::Delta {
+            job_id,
+            text,
+            tokens: tok_est,
+        },
+    );
+    Ok(TaskOutcome::Completed)
 }
 
 fn ensure_default_downloads(
@@ -1133,6 +1443,13 @@ fn download_file(
 }
 
 pub(crate) fn build_prompt(input: &ReactionPromptInput) -> String {
+    let (system, user) = build_messages(input);
+    format!(
+        "<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"
+    )
+}
+
+fn build_messages(input: &ReactionPromptInput) -> (&'static str, String) {
     let system = match input.lang {
         Lang::En => concat!(
             "You are a concise, accurate chemistry tutor inside ChimSim. ",
@@ -1274,9 +1591,7 @@ pub(crate) fn build_prompt(input: &ReactionPromptInput) -> String {
         }
     }
 
-    format!(
-        "<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"
-    )
+    (system, user)
 }
 
 fn thermal_label(dh: f64, lang: Lang) -> &'static str {
@@ -1517,6 +1832,19 @@ mod tests {
         let npu = pick_compute_device(&with_npu).unwrap();
         assert_eq!(npu.index, 3);
         assert_eq!(format_device_label(Some(npu)), "NPU: Intel AI Boost");
+    }
+
+    #[test]
+    fn server_backend_switches_cleanly_and_skips_local_download() {
+        let mut mgr = LlmManager::new();
+        assert_eq!(mgr.backend(), AiBackend::Local);
+        let ctx = eframe::egui::Context::default();
+        mgr.set_server_url("https://chimsim.polychroms.dev/".to_owned());
+        mgr.set_backend(AiBackend::Server, &ctx);
+        assert_eq!(mgr.backend(), AiBackend::Server);
+        assert!(mgr.is_model_available());
+        assert_eq!(mgr.phase(), &LlmPhase::Ready);
+        assert!(mgr.display_model().contains("Server"));
     }
 
     #[test]

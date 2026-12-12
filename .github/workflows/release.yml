@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.8.0)'
+        description: 'Release tag (e.g. v0.9.0)'
         required: true
-        default: 'v0.8.0'
+        default: 'v0.9.0'
         type: string
 
 permissions:
@@ -915,8 +915,9 @@ jobs:
           - 4 utility tools: Molar Mass & composition bar, Solution Prep, \`C1·V1 = C2·V2\` Dilution, and Empirical/Molecular Formula
           - Full English / Romanian (\`EN\` / \`RO\`) toggle and Dark / Light themes
 
-          ### Optional Local AI Assistant
-          ChimSim uses our fine-tuned **ChimSim Qwen2.5-0.5B EN/RO** (\`Q4_K_M\`, ~379 MB) in-process via \`llama.cpp\` across both **English** and **Romanian** modes — automatically accelerated via **Vulkan** on Linux/Windows GPUs and **Metal** on macOS (preferring \`ggml\` accelerator/NPU, then discrete GPU, then integrated GPU, with CPU fallback). Downloaded once on demand from \`https://physim.polychroms.dev/webdav/chimsim-qwen2.5-0.5b-ro-q4_k_m.gguf\` and cached locally, or point to any custom offline \`.gguf\` model.
+          ### Optional Local or Server AI Assistant
+          - **Desktop (\`-ai\` packages only)**: choose directly in the AI panel between **Local** (\`ChimSim Qwen2.5-0.5B EN/RO\` \`Q4_K_M\`, ~379 MB from \`physim.polychroms.dev\`, unlimited offline via Vulkan/Metal/NPU with CPU fallback) or **Server (10/day)** (uses ChimSim's hosted RTX 4060 Ti \`q8_0\` backend without downloading weights, enforced to **10 explanations / 24h**). Full **English** and **Romanian** explanations enabled.
+          - **Web (\`https://chimsim.polychroms.dev\`)**: runs on the hosted GPU server with an enforced **5 explanations / 24h** limit.
 
           ### Assets (\`-ai\` with GPU-accelerated \`llama.cpp\`, \`-no-ai\` lightweight pure-Rust build)
           - **Linux (\`x86_64\` / \`aarch64\`)**:

@@ -28,6 +28,13 @@ pub struct ReactionPromptInput {
     pub lang: Lang,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AiBackend {
+    #[default]
+    Local,
+    Server,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LlmPhase {
     NotDownloaded,
@@ -58,6 +65,14 @@ impl LlmManager {
     }
     pub fn display_model(&self) -> &str {
         ""
+    }
+    pub fn backend(&self) -> AiBackend {
+        AiBackend::Local
+    }
+    pub fn set_backend(&mut self, _backend: AiBackend, _repaint: &eframe::egui::Context) {}
+    pub fn set_server_url(&mut self, _url: String) {}
+    pub fn server_quota(&self) -> Option<(usize, usize)> {
+        None
     }
     pub fn ensure_probed(&mut self, _repaint: &eframe::egui::Context) {}
     pub fn set_custom_gguf(&mut self, _path: String) {}

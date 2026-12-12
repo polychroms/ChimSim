@@ -23,7 +23,60 @@ DB_UPSTREAM="$(validate_http_url "${DB_UPSTREAM}")"
 MODEL="$(printf '%s' "${MODEL}" | tr -cd 'A-Za-z0-9.:/_-')"
 
 if [ -n "${UPSTREAM}" ] && [ -n "${MODEL}" ]; then
-    cat > "${OUT}" <<EOF
+    if [ -n "${DB_UPSTREAM}" ]; then
+        cat > "${OUT}" <<EOF
+location = /api/ai/status {
+    default_type application/json;
+    add_header Cache-Control "no-store" always;
+    return 200 '{"enabled":true,"model":"${MODEL}","web_daily_limit":5,"desktop_daily_limit":10}';
+}
+
+location = /api/ai/quota {
+    limit_except GET { deny all; }
+    proxy_pass ${DB_UPSTREAM}/api/ai/quota\$is_args\$args;
+    proxy_http_version 1.1;
+    proxy_set_header Host \$proxy_host;
+    proxy_set_header Connection "";
+    proxy_set_header CF-Connecting-IP \$http_cf_connecting_ip;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    add_header Cache-Control "no-store" always;
+}
+
+location = /api/ai/chat {
+    client_max_body_size 32k;
+    limit_except POST { deny all; }
+    proxy_pass ${DB_UPSTREAM}/api/ai/web/chat;
+    proxy_http_version 1.1;
+    proxy_set_header Host \$proxy_host;
+    proxy_set_header Connection "";
+    proxy_set_header Content-Type "application/json";
+    proxy_set_header CF-Connecting-IP \$http_cf_connecting_ip;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    proxy_read_timeout 180s;
+    proxy_send_timeout 60s;
+    proxy_buffering off;
+}
+
+location = /api/ai/desktop/chat {
+    client_max_body_size 32k;
+    limit_except POST { deny all; }
+    proxy_pass ${DB_UPSTREAM}/api/ai/desktop/chat;
+    proxy_http_version 1.1;
+    proxy_set_header Host \$proxy_host;
+    proxy_set_header Connection "";
+    proxy_set_header Content-Type "application/json";
+    proxy_set_header CF-Connecting-IP \$http_cf_connecting_ip;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    proxy_read_timeout 180s;
+    proxy_send_timeout 60s;
+    proxy_buffering off;
+}
+EOF
+    else
+        cat > "${OUT}" <<EOF
 location = /api/ai/status {
     default_type application/json;
     add_header Cache-Control "no-store" always;
@@ -43,6 +96,7 @@ location = /api/ai/chat {
     proxy_buffering off;
 }
 EOF
+    fi
     # Pre-warm the configured model in LocalAI so it stays loaded on the GPU.
     (
         sleep 2

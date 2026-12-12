@@ -1,6 +1,6 @@
 # <img src="logo.svg" width="40" align="absmiddle" alt="ChimSim logo" /> ChimSim
 
-A pure-Rust 2D flat scientific chemistry equation and experiment calculator powered by `eframe`/`egui` (`v0.8.0`).
+A pure-Rust 2D flat scientific chemistry equation and experiment calculator powered by `eframe`/`egui` (`v0.9.0`).
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -21,46 +21,48 @@ A pure-Rust 2D flat scientific chemistry equation and experiment calculator powe
   - `C1·V1 = C2·V2` Dilution
   - Empirical / Molecular Formula
 - **Localization & Themes**: full English / Romanian (`EN` / `RO`) toggle and Dark / Light themes.
-- **Optional Local AI Assistant (EN / RO)**: runs ChimSim's fine-tuned **Qwen2.5-0.5B EN/RO** (`Q4_K_M`, ~379 MB; Apache-2.0 base) in-process via `llama.cpp` — accelerated via **Vulkan** on Linux/Windows GPUs and **Metal** on macOS (prefers `ggml` accelerator/NPU, then discrete GPU, then integrated GPU, with automatic CPU fallback). Downloaded once on demand from `physim.polychroms.dev`, or point to a local `.gguf` file (`q4_k_m` or `q8_0`).
+- **Optional Local / Server AI Assistant (EN / RO)**:
+  - **Desktop (`-ai` builds only)**: toggle between **Local** (unlimited offline **ChimSim Qwen2.5-0.5B EN/RO** `Q4_K_M`, ~379 MB from `physim.polychroms.dev` via **Vulkan** / **Metal** / NPU with CPU fallback) or **Server (10 / 24h)** (runs directly on ChimSim's GPU server with no local download).
+  - **Web**: uses ChimSim's hosted GPU (`chimsim-qwen2.5-0.5b-ro-q8_0.gguf`) with a PostgreSQL-enforced **5 explanations / 24h** limit.
 
 ## Download & Install
 
-Prebuilt packages for **`v0.8.0`** (and checksums) are available on the [GitHub Releases](https://github.com/polychroms/ChimSim/releases/latest) page. Every package ships in two variants: `-ai` (includes GPU-accelerated `llama.cpp`) and `-no-ai` (lightweight pure-Rust calculator without AI tools or Vulkan/C++ runtime dependencies).
+Prebuilt packages for **`v0.9.0`** (and checksums) are available on the [GitHub Releases](https://github.com/polychroms/ChimSim/releases/latest) page. Every package ships in two variants: `-ai` (includes GPU-accelerated `llama.cpp`) and `-no-ai` (lightweight pure-Rust calculator without AI tools or Vulkan/C++ runtime dependencies).
 
-| Platform | Architecture | Format | Artifacts (`v0.8.0`) |
+| Platform | Architecture | Format | Artifacts (`v0.9.0`) |
 | --- | --- | --- | --- |
-| Linux (universal) | `x86_64` | AppImage | `ChimSim-v0.8.0-linux-x86_64-{ai,no-ai}.AppImage` |
-| Linux (universal) | `aarch64` | AppImage | `ChimSim-v0.8.0-linux-aarch64-{ai,no-ai}.AppImage` |
-| Debian / Ubuntu / Mint / Pop!_OS | `x86_64` (`amd64`) | `.deb` | `chimsim_0.8.0_amd64-{ai,no-ai}.deb` |
-| Debian / Ubuntu / Mint / Pop!_OS | `aarch64` (`arm64`) | `.deb` | `chimsim_0.8.0_arm64-{ai,no-ai}.deb` |
-| Fedora / RHEL / openSUSE | `x86_64` | `.rpm` | `chimsim-0.8.0-1.x86_64-{ai,no-ai}.rpm` |
-| Fedora / RHEL / openSUSE | `aarch64` | `.rpm` | `chimsim-0.8.0-1.aarch64-{ai,no-ai}.rpm` |
-| Arch / CachyOS / Manjaro / EndeavourOS | `x86_64` | `.pkg.tar.zst` | `chimsim-0.8.0-1-x86_64-{ai,no-ai}.pkg.tar.zst` |
-| Arch / CachyOS / Manjaro / EndeavourOS | `aarch64` | `.pkg.tar.zst` | `chimsim-0.8.0-1-aarch64-{ai,no-ai}.pkg.tar.zst` |
-| Linux (generic archive) | `x86_64` | `.tar.gz` | `ChimSim-v0.8.0-linux-x86_64-{ai,no-ai}.tar.gz` |
-| Linux (generic archive) | `aarch64` | `.tar.gz` | `ChimSim-v0.8.0-linux-aarch64-{ai,no-ai}.tar.gz` |
-| Windows | `x86_64` | Installer (`.exe`) | `ChimSim-v0.8.0-windows-x86_64-{ai,no-ai}-setup.exe` |
-| Windows | `x86_64` | Portable (`.zip`) | `ChimSim-v0.8.0-windows-x86_64-{ai,no-ai}.zip` |
-| macOS (Apple Silicon) | `arm64` | `.dmg` | `ChimSim-v0.8.0-macos-arm64-{ai,no-ai}.dmg` |
-| macOS (Intel) | `x86_64` | `.dmg` | `ChimSim-v0.8.0-macos-x86_64-{ai,no-ai}.dmg` |
+| Linux (universal) | `x86_64` | AppImage | `ChimSim-v0.9.0-linux-x86_64-{ai,no-ai}.AppImage` |
+| Linux (universal) | `aarch64` | AppImage | `ChimSim-v0.9.0-linux-aarch64-{ai,no-ai}.AppImage` |
+| Debian / Ubuntu / Mint / Pop!_OS | `x86_64` (`amd64`) | `.deb` | `chimsim_0.9.0_amd64-{ai,no-ai}.deb` |
+| Debian / Ubuntu / Mint / Pop!_OS | `aarch64` (`arm64`) | `.deb` | `chimsim_0.9.0_arm64-{ai,no-ai}.deb` |
+| Fedora / RHEL / openSUSE | `x86_64` | `.rpm` | `chimsim-0.9.0-1.x86_64-{ai,no-ai}.rpm` |
+| Fedora / RHEL / openSUSE | `aarch64` | `.rpm` | `chimsim-0.9.0-1.aarch64-{ai,no-ai}.rpm` |
+| Arch / CachyOS / Manjaro / EndeavourOS | `x86_64` | `.pkg.tar.zst` | `chimsim-0.9.0-1-x86_64-{ai,no-ai}.pkg.tar.zst` |
+| Arch / CachyOS / Manjaro / EndeavourOS | `aarch64` | `.pkg.tar.zst` | `chimsim-0.9.0-1-aarch64-{ai,no-ai}.pkg.tar.zst` |
+| Linux (generic archive) | `x86_64` | `.tar.gz` | `ChimSim-v0.9.0-linux-x86_64-{ai,no-ai}.tar.gz` |
+| Linux (generic archive) | `aarch64` | `.tar.gz` | `ChimSim-v0.9.0-linux-aarch64-{ai,no-ai}.tar.gz` |
+| Windows | `x86_64` | Installer (`.exe`) | `ChimSim-v0.9.0-windows-x86_64-{ai,no-ai}-setup.exe` |
+| Windows | `x86_64` | Portable (`.zip`) | `ChimSim-v0.9.0-windows-x86_64-{ai,no-ai}.zip` |
+| macOS (Apple Silicon) | `arm64` | `.dmg` | `ChimSim-v0.9.0-macos-arm64-{ai,no-ai}.dmg` |
+| macOS (Intel) | `x86_64` | `.dmg` | `ChimSim-v0.9.0-macos-x86_64-{ai,no-ai}.dmg` |
 | All platforms | — | SHA-256 checksums | `SHA256SUMS.txt` |
 
 ### Platform Notes
 
 - **Linux `.AppImage`**:
   ```bash
-  chmod +x ChimSim-v0.8.0-linux-x86_64-ai.AppImage
-  ./ChimSim-v0.8.0-linux-x86_64-ai.AppImage
+  chmod +x ChimSim-v0.9.0-linux-x86_64-ai.AppImage
+  ./ChimSim-v0.9.0-linux-x86_64-ai.AppImage
   ```
   If AppImageLauncher intercepts startup on your system, launch with:
   ```bash
-  APPIMAGELAUNCHER_DISABLE=1 ./ChimSim-v0.8.0-linux-x86_64-ai.AppImage
+  APPIMAGELAUNCHER_DISABLE=1 ./ChimSim-v0.9.0-linux-x86_64-ai.AppImage
   ```
-- **Debian / Ubuntu**: `sudo apt install ./chimsim_0.8.0_amd64-ai.deb`
-- **Fedora / RHEL**: `sudo dnf install ./chimsim-0.8.0-1.x86_64-ai.rpm` (openSUSE: `sudo zypper install ./chimsim-0.8.0-1.x86_64-ai.rpm`)
-- **Arch Linux**: `sudo pacman -U ./chimsim-0.8.0-1-x86_64-ai.pkg.tar.zst`
+- **Debian / Ubuntu**: `sudo apt install ./chimsim_0.9.0_amd64-ai.deb`
+- **Fedora / RHEL**: `sudo dnf install ./chimsim-0.9.0-1.x86_64-ai.rpm` (openSUSE: `sudo zypper install ./chimsim-0.9.0-1.x86_64-ai.rpm`)
+- **Arch Linux**: `sudo pacman -U ./chimsim-0.9.0-1-x86_64-ai.pkg.tar.zst`
 - **Linux `.tar.gz`**: extract the archive and run `./install.sh` inside the extracted folder to install into `~/.local`.
-- **Windows**: run `ChimSim-v0.8.0-windows-x86_64-ai-setup.exe` to install for all users with Start Menu entries, or extract `ChimSim-v0.8.0-windows-x86_64-ai.zip` and launch `chimsim.exe`.
+- **Windows**: run `ChimSim-v0.9.0-windows-x86_64-ai-setup.exe` to install for all users with Start Menu entries, or extract `ChimSim-v0.9.0-windows-x86_64-ai.zip` and launch `chimsim.exe`.
 - **macOS**: open the `.dmg` for your architecture and drag `ChimSim.app` into `Applications`. Because releases are ad-hoc signed rather than Apple-notarized, macOS Gatekeeper may block the first launch; clear the quarantine attribute after copying:
   ```bash
   xattr -cr /Applications/ChimSim.app

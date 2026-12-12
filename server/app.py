@@ -9,6 +9,8 @@ import os
 import re
 import secrets
 import time
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager
 from fractions import Fraction
 from typing import Any
@@ -29,6 +31,10 @@ DATABASE_URL = os.environ.get(
 DAILY_USER_LIMIT = max(1, int(os.environ.get("CHIMSIM_DAILY_LIMIT", "50")))
 DAILY_REG_PER_IP = max(1, int(os.environ.get("CHIMSIM_REG_IP_LIMIT", "5")))
 SESSION_TTL_DAYS = max(1, int(os.environ.get("CHIMSIM_SESSION_DAYS", "30")))
+AI_UPSTREAM = os.environ.get("AI_UPSTREAM", "").strip().rstrip("/")
+AI_MODEL = os.environ.get("AI_MODEL", "chimsim-qwen2.5-0.5b-ro-q8_0.gguf").strip()
+AI_WEB_DAILY_LIMIT = max(1, int(os.environ.get("AI_WEB_DAILY_LIMIT", "5")))
+AI_DESKTOP_DAILY_LIMIT = max(1, int(os.environ.get("AI_DESKTOP_DAILY_LIMIT", "10")))
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,32}$")
 
@@ -115,6 +121,14 @@ CREATE TABLE IF NOT EXISTS user_reactions (
 );
 CREATE INDEX IF NOT EXISTS idx_user_reactions_order ON user_reactions (created_at DESC, id);
 CREATE INDEX IF NOT EXISTS idx_user_reactions_user_day ON user_reactions (created_by, created_at);
+
+CREATE TABLE IF NOT EXISTS ai_usage (
+    id         SERIAL PRIMARY KEY,
+    scope      TEXT NOT NULL,
+    client_ip  TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ai_usage_lookup ON ai_usage (scope, client_ip, created_at);
 """
 
 INSERT_SQL = """
@@ -214,6 +228,20 @@ class CreateReactionRequest(BaseModel):
     observations: str = Field(default="", max_length=400)
 
 
+class AiChatMessage(BaseModel):
+    role: str = Field(min_length=1, max_length=32)
+    content: str = Field(min_length=1, max_length=16000)
+
+
+class AiChatRequest(BaseModel):
+    model: str = Field(default="", max_length=160)
+    messages: list[AiChatMessage] = Field(min_length=1, max_length=16)
+    max_tokens: int = Field(default=420, ge=1, le=512)
+    temperature: float = Field(default=0.25, ge=0.0, le=2.0)
+    top_p: float = Field(default=0.85, ge=0.0, le=1.0)
+    stream: bool = False
+
+
 def _hash_password(password: str) -> str:
     salt = os.urandom(16)
     dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
@@ -238,13 +266,16 @@ def _hash_token(token: str) -> str:
 
 
 def _client_ip(request: Request) -> str:
-    xff = request.headers.get("x-forwarded-for", "").strip()
-    if xff:
-        return xff.split(",")[0].strip()[:64]
+    cf = request.headers.get("cf-connecting-ip", "").strip()
+    if cf:
+        return cf.split(",")[0].strip()[:64]
     xri = request.headers.get("x-real-ip", "").strip()
     if xri:
         return xri[:64]
-    return (request.client.host if request.client else "")[:64]
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if xff:
+        return xff.split(",")[0].strip()[:64]
+    return (request.client.host if request.client else "unknown")[:64] or "unknown"
 
 
 def _extract_bearer(authorization: str | None) -> str | None:
@@ -824,3 +855,119 @@ def create_reaction(
         "daily_limit": DAILY_USER_LIMIT,
         "daily_remaining": max(0, DAILY_USER_LIMIT - new_used),
     }
+
+
+def _scope_limit(scope: str) -> int:
+    if scope == "web":
+        return AI_WEB_DAILY_LIMIT
+    if scope == "desktop":
+        return AI_DESKTOP_DAILY_LIMIT
+    raise HTTPException(status_code=400, detail="Invalid AI scope (expected 'web' or 'desktop').")
+
+
+def _ai_usage_count(conn: psycopg.Connection[Any], scope: str, ip: str) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) AS c FROM ai_usage "
+        "WHERE scope = %s AND client_ip = %s AND created_at >= NOW() - INTERVAL '24 hours'",
+        (scope, ip),
+    ).fetchone()
+    return int(row["c"]) if row else 0
+
+
+@app.get("/api/ai/quota")
+def ai_quota(
+    request: Request,
+    scope: str = Query(default="web"),
+) -> dict[str, Any]:
+    limit = _scope_limit(scope)
+    ip = _client_ip(request)
+    with _connect() as conn:
+        used = _ai_usage_count(conn, scope, ip)
+    return {
+        "enabled": bool(AI_UPSTREAM),
+        "model": AI_MODEL,
+        "scope": scope,
+        "used": used,
+        "limit": limit,
+        "remaining": max(0, limit - used),
+    }
+
+
+def _run_scoped_ai_chat(scope: str, req: AiChatRequest, request: Request) -> dict[str, Any]:
+    limit = _scope_limit(scope)
+    if not AI_UPSTREAM:
+        raise HTTPException(status_code=503, detail="Server AI upstream is not configured.")
+    ip = _client_ip(request)
+    row_id: int | None = None
+
+    with _connect() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"{scope}:{ip}",))
+        used = _ai_usage_count(conn, scope, ip)
+        if used >= limit:
+            hint = (
+                "Download ChimSim Desktop (-ai) to run unlimited local AI on your GPU or CPU."
+                if scope == "web"
+                else "Switch to Local AI in the panel to run unlimited on your own GPU or CPU."
+            )
+            raise HTTPException(
+                status_code=429,
+                detail=f"Daily {scope} AI limit reached ({used}/{limit} explanations in the last 24h). {hint}",
+            )
+        inserted = conn.execute(
+            "INSERT INTO ai_usage (scope, client_ip) VALUES (%s, %s) RETURNING id",
+            (scope, ip),
+        ).fetchone()
+        row_id = int(inserted["id"]) if inserted else None
+        conn.commit()
+        new_used = used + 1
+
+    upstream_body = json.dumps({
+        "model": AI_MODEL,
+        "messages": [{"role": m.role, "content": m.content} for m in req.messages],
+        "max_tokens": req.max_tokens,
+        "temperature": req.temperature,
+        "top_p": req.top_p,
+        "stream": False,
+    }).encode("utf-8")
+
+    try:
+        upstream_req = urllib.request.Request(
+            f"{AI_UPSTREAM}/v1/chat/completions",
+            data=upstream_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(upstream_req, timeout=180) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if row_id is not None:
+            with _connect() as conn:
+                conn.execute("DELETE FROM ai_usage WHERE id = %s", (row_id,))
+                conn.commit()
+        err_text = exc.read().decode("utf-8", errors="replace").strip()
+        raise HTTPException(status_code=502, detail=f"AI upstream HTTP {exc.code}: {err_text[:200]}")
+    except Exception as exc:
+        if row_id is not None:
+            with _connect() as conn:
+                conn.execute("DELETE FROM ai_usage WHERE id = %s", (row_id,))
+                conn.commit()
+        raise HTTPException(status_code=502, detail=f"AI upstream request failed: {exc}")
+
+    if isinstance(payload, dict):
+        payload["quota"] = {
+            "scope": scope,
+            "used": new_used,
+            "limit": limit,
+            "remaining": max(0, limit - new_used),
+        }
+    return payload
+
+
+@app.post("/api/ai/web/chat")
+def ai_web_chat(req: AiChatRequest, request: Request) -> dict[str, Any]:
+    return _run_scoped_ai_chat("web", req, request)
+
+
+@app.post("/api/ai/desktop/chat")
+def ai_desktop_chat(req: AiChatRequest, request: Request) -> dict[str, Any]:
+    return _run_scoped_ai_chat("desktop", req, request)

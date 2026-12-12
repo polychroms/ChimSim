@@ -16,7 +16,7 @@ use crate::engine::{
     SpeciesStatus,
 };
 use crate::i18n::{self, Lang};
-use crate::llm::{LlmManager, LlmPhase, ReactionPromptInput};
+use crate::llm::{AiBackend, LlmManager, LlmPhase, ReactionPromptInput};
 use crate::reactions;
 use crate::substances;
 use crate::types::{Phase, ReactionCategory, ReactionDef};
@@ -3067,6 +3067,8 @@ impl ChimSimApp {
             }
         }
         let phase = self.llm.phase().clone();
+        let backend = self.llm.backend();
+        let quota = self.llm.server_quota();
         let busy = self.llm.is_busy();
         let available = self.llm.is_model_available();
         let loaded = self.llm.is_loaded();
@@ -3081,6 +3083,7 @@ impl ChimSimApp {
         let mut do_delete = false;
         let mut do_copy = false;
         let mut do_close = false;
+        let mut switch_backend: Option<AiBackend> = None;
 
         let badge_color = match &phase {
             LlmPhase::Ready => pal.ok,
@@ -3115,6 +3118,36 @@ impl ChimSimApp {
                     badge_color,
                     soft_tint(badge_color, pal.panel, 0.16),
                 );
+                if is_web || backend == AiBackend::Server {
+                    let (q_text, q_col) = match quota {
+                        Some((used, limit)) => {
+                            let rem = limit.saturating_sub(used);
+                            let col = if rem == 0 {
+                                pal.danger
+                            } else if rem <= 1 {
+                                pal.warn
+                            } else {
+                                pal.ok
+                            };
+                            (
+                                match lang {
+                                    Lang::En => format!("{rem}/{limit} left (24h)"),
+                                    Lang::Ro => format!("{rem}/{limit} rămase (24h)"),
+                                },
+                                col,
+                            )
+                        }
+                        None => (
+                            if is_web {
+                                lang.pick("5/day limit", "Limită 5/zi").to_owned()
+                            } else {
+                                lang.pick("10/day limit", "Limită 10/zi").to_owned()
+                            },
+                            pal.muted,
+                        ),
+                    };
+                    badge(ui, &q_text, q_col, soft_tint(q_col, pal.panel, 0.14));
+                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -3130,7 +3163,7 @@ impl ChimSimApp {
                         do_close = true;
                     }
 
-                    if !is_web {
+                    if !is_web && backend == AiBackend::Local {
                         let cfg_btn = flat_button(
                             lang.pick("Model", "Model"),
                             if self.show_ai_settings { pal.accent } else { pal.muted },
@@ -3139,6 +3172,43 @@ impl ChimSimApp {
                         );
                         if ui.add(cfg_btn).clicked() {
                             self.show_ai_settings = !self.show_ai_settings;
+                        }
+                    }
+
+                    if !is_web {
+                        let srv_active = backend == AiBackend::Server;
+                        let loc_active = backend == AiBackend::Local;
+                        let srv_btn = flat_button(
+                            lang.pick("Server (10/d)", "Server (10/zi)"),
+                            if srv_active { pal.accent } else { pal.muted },
+                            if srv_active { pal.accent_soft } else { pal.panel_alt },
+                            if srv_active { pal.accent } else { pal.border },
+                        );
+                        if ui
+                            .add_enabled(!busy, srv_btn)
+                            .on_hover_text(lang.pick(
+                                "Run on ChimSim GPU server (10 explanations / 24h limit)",
+                                "Rulează pe serverul GPU ChimSim (limită 10 explicații / 24h)",
+                            ))
+                            .clicked()
+                        {
+                            switch_backend = Some(AiBackend::Server);
+                        }
+                        let loc_btn = flat_button(
+                            lang.pick("Local", "Local"),
+                            if loc_active { pal.accent } else { pal.muted },
+                            if loc_active { pal.accent_soft } else { pal.panel_alt },
+                            if loc_active { pal.accent } else { pal.border },
+                        );
+                        if ui
+                            .add_enabled(!busy, loc_btn)
+                            .on_hover_text(lang.pick(
+                                "Run unlimited offline on local GPU / NPU / CPU",
+                                "Rulează nelimitat offline pe GPU / NPU / CPU local",
+                            ))
+                            .clicked()
+                        {
+                            switch_backend = Some(AiBackend::Local);
                         }
                     }
 
@@ -3220,30 +3290,39 @@ impl ChimSimApp {
                         .selectable(true),
                     );
                 });
-                ui.label(
-                    RichText::new(lang.pick(
+                let foot_note = if is_web || backend == AiBackend::Server {
+                    lang.pick(
+                        "Generated on ChimSim's GPU server (0.5B EN/RO) — verify chemistry details against the calculated values below.",
+                        "Generat pe serverul GPU ChimSim (0.5B RO/EN) — verifică detaliile chimice față de valorile calculate mai jos.",
+                    )
+                } else {
+                    lang.pick(
                         "Generated locally by a 0.5B model — verify chemistry details against the calculated values below.",
                         "Generat local de un model 0.5B — verifică detaliile chimice față de valorile calculate mai jos.",
-                    ))
-                    .size(10.0)
-                    .color(pal.muted),
-                );
+                    )
+                };
+                ui.label(RichText::new(foot_note).size(10.0).color(pal.muted));
             } else if !busy && !matches!(phase, LlmPhase::Error(_)) {
-                let prompt_hint = if available {
+                let prompt_hint = if backend == AiBackend::Server {
+                    lang.pick(
+                        "Using ChimSim GPU server (10 explanations / 24h per IP). Switch to Local anytime for unlimited offline runs.",
+                        "Rulează pe serverul GPU ChimSim (limită 10 explicații / 24h per IP). Poți comuta la Local oricând pentru rulare nelimitată offline.",
+                    )
+                } else if available {
                     lang.pick(
                         "Model is ready offline. Click Explain to generate a concise reaction description.",
                         "Modelul este disponibil offline. Apasă Explică pentru o descriere concisă a reacției.",
                     )
                 } else {
                     lang.pick(
-                        "Optional on-device ChimSim 0.5B EN/RO model (runs on GPU/accelerator via Vulkan or Metal with CPU fallback). Downloaded once from physim.polychroms.dev and cached — or set a local .gguf under Model.",
-                        "Model local opțional ChimSim 0.5B RO/EN (rulează pe GPU/accelerator via Vulkan sau Metal, cu rezervă pe CPU). Se descarcă o singură dată de pe physim.polychroms.dev — sau alege un fișier .gguf local din Model.",
+                        "Optional on-device ChimSim 0.5B EN/RO model (runs on GPU/accelerator via Vulkan or Metal with CPU fallback). Downloaded once from physim.polychroms.dev and cached — or switch to Server (10/day).",
+                        "Model local opțional ChimSim 0.5B RO/EN (rulează pe GPU/accelerator via Vulkan sau Metal, cu rezervă pe CPU). Se descarcă de pe physim.polychroms.dev — sau comută la Server (10/zi).",
                     )
                 };
                 ui.label(RichText::new(prompt_hint).size(11.1).color(pal.muted));
             }
 
-            if self.show_ai_settings {
+            if !is_web && backend == AiBackend::Local && self.show_ai_settings {
                 ui.separator();
                 let cached_mb = self.llm.cached_bytes() as f64 / 1_048_576.0;
                 ui.horizontal_wrapped(|ui| {
@@ -3320,6 +3399,9 @@ impl ChimSimApp {
             }
         });
 
+        if let Some(target) = switch_backend {
+            self.llm.set_backend(target, ctx);
+        }
         if do_copy {
             ctx.copy_text(self.llm.output().to_owned());
             self.set_toast(lang.pick("Copied AI description", "Descriere AI copiată"));
@@ -5510,6 +5592,7 @@ impl ChimSimApp {
 impl eframe::App for ChimSimApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.now_secs = ctx.input(|i| i.time);
+        self.llm.set_server_url(self.community.server_url.clone());
         self.llm.poll();
         self.community.ensure_started(ctx);
         if self.pending_community_sync {

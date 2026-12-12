@@ -34,6 +34,13 @@ pub struct ReactionPromptInput {
     pub lang: Lang,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AiBackend {
+    #[default]
+    Local,
+    Server,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum LlmPhase {
@@ -56,6 +63,16 @@ struct StatusResponse {
     enabled: bool,
     #[serde(default)]
     model: String,
+    #[serde(default)]
+    web_daily_limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct QuotaResponse {
+    #[serde(default)]
+    used: usize,
+    #[serde(default)]
+    limit: usize,
 }
 
 #[derive(Serialize)]
@@ -80,6 +97,8 @@ struct ChatResponse {
     choices: Vec<ChatChoice>,
     #[serde(default)]
     error: Option<serde_json::Value>,
+    #[serde(default)]
+    quota: Option<QuotaResponse>,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +121,7 @@ struct Shared {
     output: String,
     job_id: u64,
     abort: Option<web_sys::AbortController>,
+    quota: Option<(usize, usize)>,
 }
 
 pub struct LlmManager {
@@ -112,6 +132,7 @@ pub struct LlmManager {
     model_snap: String,
     enabled_snap: bool,
     probing_snap: bool,
+    quota_snap: Option<(usize, usize)>,
 }
 
 impl LlmManager {
@@ -127,12 +148,14 @@ impl LlmManager {
                 output: String::new(),
                 job_id: 0,
                 abort: None,
+                quota: None,
             })),
             phase_snap: LlmPhase::NotDownloaded,
             output_snap: String::new(),
             model_snap: "ChimSim Qwen2.5-0.5B".to_owned(),
             enabled_snap: false,
             probing_snap: false,
+            quota_snap: None,
         }
     }
 
@@ -142,6 +165,18 @@ impl LlmManager {
 
     pub fn display_model(&self) -> &str {
         &self.model_snap
+    }
+
+    pub fn backend(&self) -> AiBackend {
+        AiBackend::Server
+    }
+
+    pub fn set_backend(&mut self, _backend: AiBackend, _repaint: &eframe::egui::Context) {}
+
+    pub fn set_server_url(&mut self, _url: String) {}
+
+    pub fn server_quota(&self) -> Option<(usize, usize)> {
+        self.quota_snap
     }
 
     pub fn set_custom_gguf(&mut self, _path: String) {}
@@ -187,6 +222,7 @@ impl LlmManager {
         let ctx = repaint.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let res = fetch_status().await;
+            let quota_res = fetch_web_quota().await;
             {
                 let mut st = shared.borrow_mut();
                 st.probing = false;
@@ -195,6 +231,9 @@ impl LlmManager {
                     Ok(info) if info.enabled && !info.model.trim().is_empty() => {
                         st.enabled = true;
                         st.model = format!("{} (GPU)", info.model.trim());
+                        if let Some(lim) = info.web_daily_limit.filter(|&l| l > 0) {
+                            st.quota.get_or_insert((0, lim));
+                        }
                         if !matches!(st.phase, LlmPhase::Generating { .. }) {
                             st.phase = LlmPhase::Ready;
                         }
@@ -202,6 +241,11 @@ impl LlmManager {
                     _ => {
                         st.enabled = false;
                         st.phase = LlmPhase::NotDownloaded;
+                    }
+                }
+                if let Ok(q) = quota_res {
+                    if q.limit > 0 {
+                        st.quota = Some((q.used, q.limit));
                     }
                 }
             }
@@ -262,12 +306,19 @@ impl LlmManager {
                 if st.job_id == job_id {
                     st.abort = None;
                     match result {
-                        Ok(text) => {
+                        Ok((text, quota)) => {
                             st.output = text;
                             st.phase = LlmPhase::Ready;
+                            if let Some(q) = quota.filter(|q| q.limit > 0) {
+                                st.quota = Some((q.used, q.limit));
+                            }
                         }
                         Err(err) => {
-                            st.phase = LlmPhase::Error(err);
+                            if err.starts_with("429:") {
+                                let lim = st.quota.map(|(_, l)| l).unwrap_or(5);
+                                st.quota = Some((lim, lim));
+                            }
+                            st.phase = LlmPhase::Error(err.trim_start_matches("429:").trim().to_owned());
                         }
                     }
                 }
@@ -314,6 +365,7 @@ impl LlmManager {
         }
         self.enabled_snap = st.enabled;
         self.probing_snap = st.probing;
+        self.quota_snap = st.quota;
     }
 }
 
@@ -339,11 +391,27 @@ async fn fetch_status() -> Result<StatusResponse, String> {
     serde_json::from_str(&text).map_err(|e| format!("Invalid AI status JSON: {e}"))
 }
 
+async fn fetch_web_quota() -> Result<QuotaResponse, String> {
+    let window = web_sys::window().ok_or_else(|| "No browser window".to_owned())?;
+    let resp_val = JsFuture::from(window.fetch_with_str("./api/ai/quota?scope=web"))
+        .await
+        .map_err(js_err)?;
+    let resp: web_sys::Response = resp_val.dyn_into().map_err(js_err)?;
+    if !resp.ok() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let text_val = JsFuture::from(resp.text().map_err(js_err)?)
+        .await
+        .map_err(js_err)?;
+    let text = text_val.as_string().unwrap_or_default();
+    serde_json::from_str(&text).map_err(|e| format!("Invalid AI quota JSON: {e}"))
+}
+
 async fn fetch_completion(
     model: &str,
     input: &ReactionPromptInput,
     signal: Option<&web_sys::AbortSignal>,
-) -> Result<String, String> {
+) -> Result<(String, Option<QuotaResponse>), String> {
     let (system_msg, user_msg) = build_messages(input);
     let payload = ChatRequest {
         model,
@@ -351,7 +419,7 @@ async fn fetch_completion(
             ChatMessage { role: "system", content: system_msg },
             ChatMessage { role: "user", content: &user_msg },
         ],
-        max_tokens: 280,
+        max_tokens: 420,
         temperature: 0.25,
         top_p: 0.85,
         stream: false,
@@ -381,7 +449,14 @@ async fn fetch_completion(
         .map_err(js_err)?;
     let text = text_val.as_string().unwrap_or_default();
     if !resp.ok() {
-        return Err(format!("AI server HTTP {status}: {}", text.trim()));
+        let detail = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| format!("AI server HTTP {status}: {}", text.trim()));
+        if status == 429 {
+            return Err(format!("429:{detail}"));
+        }
+        return Err(detail);
     }
     let parsed: ChatResponse =
         serde_json::from_str(&text).map_err(|e| format!("Invalid AI response JSON: {e}"))?;
@@ -395,7 +470,7 @@ async fn fetch_completion(
         .map(|c| c.message.content.trim().to_owned())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "AI server returned an empty response.".to_owned())?;
-    Ok(content)
+    Ok((content, parsed.quota))
 }
 
 fn build_messages(input: &ReactionPromptInput) -> (&'static str, String) {
