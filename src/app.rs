@@ -2464,10 +2464,9 @@ impl ChimSimApp {
                     CalcMode::CustomEquation => self.draw_custom_equation_editor(ui, pal),
                 }
 
-                // 3. Balanced Equation Card (or error banner) + optional local 0.5B AI explanation (EN only)
+                // 3. Balanced Equation Card (or error banner) + optional local 0.5B AI explanation (EN / RO)
                 self.draw_equation_card(ui, ctx, pal);
                 if AI_COMPILED
-                    && self.lang == Lang::En
                     && (self.show_ai_panel || self.llm.is_busy() || !self.llm.output().is_empty())
                 {
                     self.draw_ai_card(ui, ctx, pal);
@@ -2953,7 +2952,7 @@ impl ChimSimApp {
     }
 
     fn trigger_ai_explain(&mut self, ctx: &egui::Context) {
-        if !AI_COMPILED || self.lang != Lang::En {
+        if !AI_COMPILED {
             return;
         }
         let Some(eq) = &self.balanced else {
@@ -2963,11 +2962,12 @@ impl ChimSimApp {
         let rxn = self.active_reaction;
         let (limiting, excess, products_summary, dh, q, dg, gas_l, est_dt, est_ph) =
             if let Some(exp) = &self.experiment {
+                let rem_word = lang.pick("left", "rămași");
                 let excess: Vec<String> = exp
                     .rows
                     .iter()
                     .filter(|r| !r.is_product && r.status == SpeciesStatus::Excess)
-                    .map(|r| format!("{} ({:.3} mol / {:.2} g left)", r.formula, r.final_mol, r.final_g))
+                    .map(|r| format!("{} ({:.3} mol / {:.2} g {rem_word})", r.formula, r.final_mol, r.final_g))
                     .collect();
                 let prods: Vec<String> = exp
                     .rows

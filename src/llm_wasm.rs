@@ -400,59 +400,138 @@ async fn fetch_completion(
 
 fn build_messages(input: &ReactionPromptInput) -> (&'static str, String) {
     let system = match input.lang {
-        Lang::En => "You are a concise chemistry assistant. Write 3 to 5 accurate plain-text sentences (no markdown, headings, or bullet lists) describing the reaction type, physical observations, limiting/excess reagents, and heat effect. Rely strictly on the supplied calculated data without inventing numbers or contradicting ΔH°.",
-        Lang::Ro => "Ești un asistent concis de chimie. Scrie 3 până la 5 propoziții corecte în limba română cu diacritice, text simplu (fără markdown, titluri sau liste), descriind tipul reacției, observațiile fizice, reactantul limitant/în exces și efectul termic. Bazează-te strict pe datele calculate furnizate, fără a inventa numere și fără a contrazice semnul ΔH°.",
+        Lang::En => concat!(
+            "You are a concise, accurate chemistry tutor inside ChimSim. ",
+            "Write 3 to 5 sentences in plain English explaining the reaction ",
+            "(no markdown headings, bold markup, or bullet lists). ",
+            "Cover the reaction type or mechanism, what happens physically or observably, ",
+            "and interpret the limiting/excess reagents, heat flow (strictly matching the sign of ΔH°), ",
+            "and spontaneity from the supplied calculated data without inventing numbers or contradicting ΔH°."
+        ),
+        Lang::Ro => concat!(
+            "Ești un profesor de chimie concis și precis din ChimSim. ",
+            "Scrie 3 până la 5 propoziții în limba română naturală, cu diacritice corecte (ă, â, î, ș, ț), ",
+            "care explică reacția în text simplu (fără titluri markdown, marcaje bold sau liste cu puncte). ",
+            "Prezintă tipul sau mecanismul reacției, ce se observă fizic sau chimic ",
+            "și interpretează reactantul limitant/în exces, schimbul termic (strict conform semnului ΔH°) ",
+            "și spontaneitatea pe baza datelor calculate furnizate, fără a inventa valori sau a contrazice ΔH°."
+        ),
     };
-    let mut lines = vec![format!("Equation: {}", input.equation)];
-    if let Some(name) = &input.reaction_name {
-        lines.push(format!("Name: {name}"));
+    let mut lines = Vec::new();
+    match input.lang {
+        Lang::En => {
+            lines.push(format!("Balanced equation: {}", input.equation));
+            if let Some(name) = input.reaction_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(format!("Reaction name: {name}"));
+            }
+            if let Some(cat) = input.category.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(format!("Category: {cat}"));
+            }
+            if let Some(cond) = input.conditions.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(format!("Reaction conditions: {cond}"));
+            }
+            if let Some(obs) = input.curated_observation.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(format!("Observed behavior: {obs}"));
+            }
+            lines.push(format!(
+                "Operating state: {:.1} °C, {:.2} atm, yield {:.1}%",
+                input.temp_c, input.pressure_atm, input.yield_pct
+            ));
+            if !input.limiting.is_empty() {
+                lines.push(format!("Limiting reagent(s): {}", input.limiting.join(", ")));
+            }
+            if !input.excess.is_empty() {
+                lines.push(format!("Excess reagent(s): {}", input.excess.join(", ")));
+            }
+            if !input.products_summary.is_empty() {
+                lines.push(format!("Products: {}", input.products_summary.join(", ")));
+            }
+            if let Some(dh) = input.dh_kj_mol {
+                let kind = if dh < 0.0 { "exothermic" } else if dh > 0.0 { "endothermic" } else { "thermoneutral" };
+                lines.push(format!("ΔH°: {dh:+.2} kJ/mol ({kind})"));
+            }
+            if let Some(q) = input.total_heat_kj {
+                let dir = if q < 0.0 { "released" } else if q > 0.0 { "absorbed" } else { "neutral" };
+                lines.push(format!("Total heat change: {q:+.2} kJ ({dir})"));
+            }
+            if let Some(dg) = input.dg_kj_mol {
+                let kind = if dg < 0.0 {
+                    "spontaneous at standard state"
+                } else if dg > 0.0 {
+                    "non-spontaneous at standard state"
+                } else {
+                    "at equilibrium"
+                };
+                lines.push(format!("ΔG°: {dg:+.2} kJ/mol ({kind})"));
+            }
+            if input.gas_produced_l > 0.0 {
+                lines.push(format!("Gas produced: {:.3} L", input.gas_produced_l));
+            }
+            if let Some(dt) = input.est_delta_temp_c {
+                lines.push(format!("Estimated temperature change ΔT: {dt:+.2} °C"));
+            }
+            if let Some(ph) = input.est_final_ph {
+                lines.push(format!("Estimated final pH: {ph:.2}"));
+            }
+            lines.push("Explain this reaction clearly in 3-5 plain-text sentences.".to_owned());
+        }
+        Lang::Ro => {
+            lines.push(format!("Ecuația echilibrată: {}", input.equation));
+            if let Some(name) = input.reaction_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(format!("Denumirea reacției: {name}"));
+            }
+            if let Some(cat) = input.category.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(format!("Categorie: {cat}"));
+            }
+            if let Some(cond) = input.conditions.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(format!("Condiții de reacție: {cond}"));
+            }
+            if let Some(obs) = input.curated_observation.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(format!("Observații: {obs}"));
+            }
+            lines.push(format!(
+                "Parametri: {:.1} °C, {:.2} atm, randament {:.1}%",
+                input.temp_c, input.pressure_atm, input.yield_pct
+            ));
+            if !input.limiting.is_empty() {
+                lines.push(format!("Reactant limitant: {}", input.limiting.join(", ")));
+            }
+            if !input.excess.is_empty() {
+                lines.push(format!("Reactant în exces: {}", input.excess.join(", ")));
+            }
+            if !input.products_summary.is_empty() {
+                lines.push(format!("Produși: {}", input.products_summary.join(", ")));
+            }
+            if let Some(dh) = input.dh_kj_mol {
+                let kind = if dh < 0.0 { "exotermă" } else if dh > 0.0 { "endotermă" } else { "termoneutră" };
+                lines.push(format!("ΔH°: {dh:+.2} kJ/mol ({kind})"));
+            }
+            if let Some(q) = input.total_heat_kj {
+                let dir = if q < 0.0 { "eliberată" } else if q > 0.0 { "absorbită" } else { "neutră" };
+                lines.push(format!("Căldură totală schimbată: {q:+.2} kJ ({dir})"));
+            }
+            if let Some(dg) = input.dg_kj_mol {
+                let kind = if dg < 0.0 {
+                    "spontană în stare standard"
+                } else if dg > 0.0 {
+                    "nespontană în stare standard"
+                } else {
+                    "la echilibru"
+                };
+                lines.push(format!("ΔG°: {dg:+.2} kJ/mol ({kind})"));
+            }
+            if input.gas_produced_l > 0.0 {
+                lines.push(format!("Gaz degajat: {:.3} L", input.gas_produced_l));
+            }
+            if let Some(dt) = input.est_delta_temp_c {
+                lines.push(format!("Variație estimată de temperatură ΔT: {dt:+.2} °C"));
+            }
+            if let Some(ph) = input.est_final_ph {
+                lines.push(format!("pH final estimat: {ph:.2}"));
+            }
+            lines.push("Explică clar această reacție în limba română, în 3-5 propoziții de text simplu.".to_owned());
+        }
     }
-    if let Some(cat) = &input.category {
-        lines.push(format!("Category: {cat}"));
-    }
-    if let Some(cond) = &input.conditions {
-        lines.push(format!("Conditions: {cond}"));
-    }
-    if let Some(obs) = &input.curated_observation {
-        lines.push(format!("Observed behavior: {obs}"));
-    }
-    lines.push(format!(
-        "T = {:.1} °C, P = {:.2} atm, Yield = {:.1}%",
-        input.temp_c, input.pressure_atm, input.yield_pct
-    ));
-    if !input.limiting.is_empty() {
-        lines.push(format!("Limiting reagent: {}", input.limiting.join(", ")));
-    }
-    if !input.excess.is_empty() {
-        lines.push(format!("Excess remaining: {}", input.excess.join("; ")));
-    }
-    if !input.products_summary.is_empty() {
-        lines.push(format!("Products formed: {}", input.products_summary.join("; ")));
-    }
-    if let Some(dh) = input.dh_kj_mol {
-        let kind = if dh < -0.05 { "exothermic" } else if dh > 0.05 { "endothermic" } else { "thermoneutral" };
-        lines.push(format!("ΔH° = {dh:+.1} kJ/mol ({kind})"));
-    }
-    if let Some(q) = input.total_heat_kj {
-        lines.push(format!("Total heat q = {q:+.2} kJ"));
-    }
-    if let Some(dg) = input.dg_kj_mol {
-        lines.push(format!("ΔG° = {dg:+.1} kJ/mol"));
-    }
-    if input.gas_produced_l > 0.0 {
-        lines.push(format!("Gas evolved: {:.2} L", input.gas_produced_l));
-    }
-    if let Some(dt) = input.est_delta_temp_c {
-        lines.push(format!("Estimated aqueous ΔT: {dt:+.1} °C"));
-    }
-    if let Some(ph) = input.est_final_ph {
-        lines.push(format!("Estimated final pH: {ph:.2}"));
-    }
-    let ask = match input.lang {
-        Lang::En => "Explain this reaction briefly in English.",
-        Lang::Ro => "Explică pe scurt această reacție în limba română.",
-    };
-    lines.push(ask.to_owned());
     (system, lines.join("\n"))
 }
 
