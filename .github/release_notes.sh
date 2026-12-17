@@ -17,9 +17,11 @@ fi
 COMMIT_LOG=""
 if git rev-parse --git-dir >/dev/null 2>&1; then
   # Match previous git tag or previous "(vX.Y.Z)" release commit so workflow_dispatch releases stay scoped.
-  PREV_REF="$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "${TAG}" | head -n 1 || true)"
+  ALL_TAGS="$(git tag --list 'v*' --sort=-v:refname)"
+  PREV_REF="$(printf '%s\n' "${ALL_TAGS}" | awk -v cur="${TAG}" '$0 != cur { print; exit }')"
   if [ -z "${PREV_REF}" ] || [ "${PREV_REF}" = "v0.3.2" ]; then
-    PREV_REL="$(git log --no-merges --pretty=format:'%H %s' -n 60 | awk -v cur="(${TAG})" 'index($0, "(v") && index($0, cur)==0 { print $1; exit }')"
+    RECENT_LOGS="$(git log --no-merges --pretty=format:'%H %s' -n 60)"
+    PREV_REL="$(printf '%s\n' "${RECENT_LOGS}" | awk -v cur="(${TAG})" 'index($0, "(v") && index($0, cur)==0 { print $1; exit }')"
     [ -n "${PREV_REL}" ] && PREV_REF="${PREV_REL}"
   fi
   if [ -n "${PREV_REF}" ] && git rev-parse -q --verify "${PREV_REF}^{commit}" >/dev/null 2>&1; then

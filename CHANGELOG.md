@@ -2,6 +2,17 @@
 
 All notable changes to **ChimSim** are documented in this file.
 
+## [v0.11.0] - 2026-12-17
+### Added
+- **Higher-Contrast Print Palette & Searchable Advanced PDF Report Mode (`src/report_pdf.rs`, `src/app.rs`)**:
+  - **Higher Print Contrast**: upgraded default PDF inks (`#000000` black body ink, crisp charcoal secondary ink, darker visible rules/borders, deeper `#101A2A` headers, richer chart colors with bar outlines), plus an **Ultra-High Contrast Monochrome / B&W Laser** mode and **Full Table Grid Borders** toggle.
+  - **Advanced Mode with Live Search Bar (`49` precision options)**: added a **Standard | Advanced (Search & Fine Control)** switcher, real-time bilingual **EN / RO option search bar**, instant presets (**Standard**, **Everything / Max Detail**, **B&W Laser Crisp**, **Minimal 1-page**), live page estimate badge, and a configurable **1–100 Page Hard Cap** (`MAX_REPORT_PAGES = 100`).
+  - **Granular Analytical & Reference Sections (up to 100 pages per single experiment)**:
+    - *Equation & Audits*: species full names, LHS/RHS ionic charge verification, molar equivalence ratio matrix (`mol col / mol row`).
+    - *Thermodynamics & Phase Chemistry*: heat unit conversions (`kJ`, `J`, `kcal`, `Wh`, `BTU`), equilibrium `K_eq` note, theoretical-vs-actual yield diff, element-by-element Atom & Mass Conservation audit, ideal gas breakdown (`V(T,P)`, `V_STP`, partial pressure `kPa`, mole fraction, density `g/L`), aqueous molarity speciation.
+    - *Parametric Multi-Page Sensitivity Sweeps*: configurable `10–500`-step tables for **Yield Sensitivity (`1%–100%`)**, **Isobaric Temperature (`0–250 °C` with `ΔG(T)`)**, **Isothermal Pressure (`0.25–10 atm`)**, **Equivalence / Titration Curve (`0.1x–2.0x` via engine recalculation)**, and **Batch Scale-Up (`0.1x–100x`)**.
+    - *Visual & Reference Dossiers*: dual mol + g stoichiometry charts, elemental mass % stacked composition diagram, yield curve plot, per-species elemental % breakdown, full **IUPAC Element Dossiers**, deep **Substance Reference Sheets**, per-reagent **SDS Safety Cards**, up to **1,500 Related Catalog Reactions**, individual Lab Widget toggles, and instructor verification/signature block.
+
 ## [v0.10.0] - 2026-12-17
 ### Added
 - **Print-Ready Chemistry Reports (PDF) — Desktop & Web (`src/report_pdf.rs`, `src/app.rs`)**: added a pure-Rust A4 PDF 1.4 report generator compiled across Linux, Windows, macOS (`-ai` & `-no-ai`), and WebAssembly (`wasm32`) with zero extra external dependencies.

@@ -295,6 +295,7 @@ pub struct ChimSimApp {
     show_rxn_creator_win: bool,
     show_report_win: bool,
     report_opts: ReportOptions,
+    report_search: String,
     report_filename: String,
     #[cfg(not(target_arch = "wasm32"))]
     report_dir: String,
@@ -429,6 +430,7 @@ impl ChimSimApp {
             show_rxn_creator_win: false,
             show_report_win: false,
             report_opts: ReportOptions::default(),
+            report_search: String::new(),
             report_filename: String::new(),
             #[cfg(not(target_arch = "wasm32"))]
             report_dir: report_pdf::default_output_dir().to_string_lossy().into_owned(),
@@ -1069,6 +1071,7 @@ impl ChimSimApp {
 
         let pdf_bytes = report_pdf::build_pdf(&ReportInput {
             balanced: eq,
+            inputs: &self.inputs,
             experiment: self.experiment.as_ref(),
             reaction_name: rxn_name,
             reaction_category: rxn_cat,
@@ -1137,6 +1140,17 @@ impl ChimSimApp {
         let mut copy_saved_path: Option<String> = None;
         let has_ai_text = AI_COMPILED && !self.llm.output().trim().is_empty();
         let has_exp = self.experiment.is_some();
+        let n_species = self
+            .balanced
+            .as_ref()
+            .map(|e| e.reactants.len() + e.products.len())
+            .unwrap_or(2);
+        let est_pages = report_pdf::estimate_pages(&self.report_opts, n_species, has_exp);
+        let win_w = if self.report_opts.advanced_mode {
+            640.0
+        } else {
+            500.0
+        };
 
         egui::Window::new(lang.pick(
             "Print-Ready Chemistry Report (PDF)",
@@ -1145,56 +1159,87 @@ impl ChimSimApp {
         .id(egui::Id::new("pdf_report_window"))
         .open(&mut open)
         .collapsible(false)
-        .resizable(false)
-        .default_width(500.0)
+        .resizable(true)
+        .default_width(win_w)
+        .min_width(470.0)
         .show(ctx, |ui| {
-            ui.label(
-                RichText::new(lang.pick(
-                    "Automatically compiles an A4 print-ready laboratory PDF report with formatted formulas, stoichiometry balance, energetics, vector diagrams, safety hazards, AI summary, and lab widgets.",
-                    "Generează automat un raport de laborator A4 gata de tipărit (PDF) cu formule formatate, stoechiometrie, energetică, diagrame vectoriale, pericole, rezumat AI și widgeturi de laborator.",
-                ))
-                .size(11.3)
-                .color(pal.muted),
-            );
-            ui.add_space(6.0);
+            // Mode selector + live page estimate pill
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (adv, lbl) in [
+                    (false, lang.pick("Standard", "Standard")),
+                    (true, lang.pick("Advanced (Search & Fine Control)", "Avansat (Căutare și Detalii)")),
+                ] {
+                    let active = self.report_opts.advanced_mode == adv;
+                    let btn = egui::Button::new(
+                        RichText::new(lbl)
+                            .size(11.6)
+                            .strong()
+                            .color(if active { Color32::WHITE } else { pal.text }),
+                    )
+                    .fill(if active { pal.accent } else { pal.panel_alt })
+                    .stroke(Stroke::new(1.0_f32, if active { pal.accent } else { pal.border }))
+                    .corner_radius(CornerRadius::same(3))
+                    .min_size(Vec2::new(0.0, 24.0));
+                    if ui.add(btn).clicked() {
+                        self.report_opts.advanced_mode = adv;
+                    }
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let max_p = self.report_opts.max_pages.clamp(1, report_pdf::MAX_REPORT_PAGES);
+                    let badge_txt = match lang {
+                        Lang::En => format!("~{est_pages} pp (max {max_p} / {})", report_pdf::MAX_REPORT_PAGES),
+                        Lang::Ro => format!("~{est_pages} pag. (max {max_p} / {})", report_pdf::MAX_REPORT_PAGES),
+                    };
+                    badge(
+                        ui,
+                        &badge_txt,
+                        if est_pages >= max_p { pal.warn } else { pal.ok },
+                        pal.panel_alt,
+                    );
+                });
+            });
+            ui.add_space(5.0);
 
             egui::Grid::new("pdf_report_fields_grid")
                 .num_columns(2)
-                .spacing([8.0, 5.0])
+                .spacing([8.0, 4.0])
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(lang.pick("Report Title", "Titlu raport"))
-                            .size(11.4)
+                            .size(11.2)
                             .color(pal.muted),
                     );
+                    let field_w = if self.report_opts.advanced_mode { 490.0 } else { 355.0 };
                     ui.add(
                         egui::TextEdit::singleline(&mut self.report_opts.title)
-                            .desired_width(355.0)
+                            .desired_width(field_w)
                             .hint_text(lang.pick("Chemistry Experiment Report", "Raport Experiment Chimic")),
                     );
                     ui.end_row();
 
                     ui.label(
                         RichText::new(lang.pick("Author / Lab", "Autor / Lab."))
-                            .size(11.4)
+                            .size(11.2)
                             .color(pal.muted),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.report_opts.author)
-                            .desired_width(355.0)
+                            .desired_width(field_w)
                             .hint_text(lang.pick("Optional (name, class, or lab group)", "Opțional (nume, clasă sau grupă)")),
                     );
                     ui.end_row();
 
                     ui.label(
                         RichText::new(lang.pick("Filename", "Nume fișier"))
-                            .size(11.4)
+                            .size(11.2)
                             .color(pal.muted),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.report_filename)
-                            .font(FontId::new(11.4, FontFamily::Monospace))
-                            .desired_width(355.0)
+                            .font(FontId::new(11.2, FontFamily::Monospace))
+                            .desired_width(field_w)
                             .hint_text("ChimSim-Report.pdf"),
                     );
                     ui.end_row();
@@ -1203,93 +1248,479 @@ impl ChimSimApp {
                     {
                         ui.label(
                             RichText::new(lang.pick("Save Folder", "Folder salvare"))
-                                .size(11.4)
+                                .size(11.2)
                                 .color(pal.muted),
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.report_dir)
-                                .font(FontId::new(11.2, FontFamily::Monospace))
-                                .desired_width(355.0),
+                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                .desired_width(field_w),
                         );
                         ui.end_row();
                     }
                 });
 
             ui.add_space(6.0);
-            egui::Frame {
-                fill: pal.panel_alt,
-                stroke: Stroke::new(1.0_f32, pal.border),
-                corner_radius: CornerRadius::same(4),
-                inner_margin: Margin::symmetric(10, 7),
-                ..Default::default()
-            }
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(lang.pick("SECTIONS INCLUDED", "SECȚIUNI INCLUSE"))
-                        .size(10.2)
-                        .strong()
-                        .color(pal.muted),
-                );
-                ui.add_space(3.0);
-                ui.columns(2, |cols| {
-                    cols[0].add_enabled(
-                        has_exp,
-                        egui::Checkbox::new(
-                            &mut self.report_opts.include_energetics,
-                            lang.pick("Energetics & KPI readouts", "Energetică și indicatori KPI"),
-                        ),
-                    );
-                    cols[0].add_enabled(
-                        has_exp,
-                        egui::Checkbox::new(
-                            &mut self.report_opts.include_stoich,
-                            lang.pick("Stoichiometry & mass table", "Tabel stoechiometrie și masă"),
-                        ),
-                    );
-                    cols[0].add_enabled(
-                        has_exp,
-                        egui::Checkbox::new(
-                            &mut self.report_opts.include_diagrams,
-                            lang.pick("Vector charts (bars + energy)", "Diagrame vectoriale (bare + energie)"),
-                        ),
-                    );
 
-                    cols[1].checkbox(
-                        &mut self.report_opts.include_hazards,
-                        lang.pick("Reagent safety & hazards", "Siguranță și pericole reactivi"),
+            if !self.report_opts.advanced_mode {
+                egui::Frame {
+                    fill: pal.panel_alt,
+                    stroke: Stroke::new(1.0_f32, pal.border),
+                    corner_radius: CornerRadius::same(4),
+                    inner_margin: Margin::symmetric(10, 7),
+                    ..Default::default()
+                }
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(lang.pick("SECTIONS INCLUDED (HIGH-CONTRAST PRINT)", "SECȚIUNI INCLUSE (CONTRAST RIDICAT)"))
+                            .size(10.0)
+                            .strong()
+                            .color(pal.muted),
                     );
-                    cols[1].add_enabled(
-                        has_ai_text,
-                        egui::Checkbox::new(
-                            &mut self.report_opts.include_ai,
-                            if has_ai_text {
-                                lang.pick("AI explanation", "Explicație AI")
-                            } else {
-                                lang.pick("AI explanation (run AI first)", "Explicație AI (rulează AI întâi)")
-                            },
-                        ),
-                    );
-                    cols[1].checkbox(
-                        &mut self.report_opts.include_widgets,
-                        lang.pick("Lab notes & widget tables", "Notițe și widgeturi laborator"),
-                    );
+                    ui.add_space(3.0);
+                    ui.columns(2, |cols| {
+                        cols[0].add_enabled(
+                            has_exp,
+                            egui::Checkbox::new(
+                                &mut self.report_opts.include_energetics,
+                                lang.pick("Energetics & KPI readouts", "Energetică și indicatori KPI"),
+                            ),
+                        );
+                        cols[0].add_enabled(
+                            has_exp,
+                            egui::Checkbox::new(
+                                &mut self.report_opts.include_stoich,
+                                lang.pick("Stoichiometry & mass table", "Tabel stoechiometrie și masă"),
+                            ),
+                        );
+                        cols[0].add_enabled(
+                            has_exp,
+                            egui::Checkbox::new(
+                                &mut self.report_opts.include_diagrams,
+                                lang.pick("Vector charts (bars + energy)", "Diagrame vectoriale (bare + energie)"),
+                            ),
+                        );
+
+                        cols[1].checkbox(
+                            &mut self.report_opts.include_hazards,
+                            lang.pick("Reagent safety & hazards", "Siguranță și pericole reactivi"),
+                        );
+                        cols[1].add_enabled(
+                            has_ai_text,
+                            egui::Checkbox::new(
+                                &mut self.report_opts.include_ai,
+                                if has_ai_text {
+                                    lang.pick("AI explanation", "Explicație AI")
+                                } else {
+                                    lang.pick("AI explanation (run AI first)", "Explicație AI (rulează AI întâi)")
+                                },
+                            ),
+                        );
+                        cols[1].checkbox(
+                            &mut self.report_opts.include_widgets,
+                            lang.pick("Lab notes & widget tables", "Notițe și widgeturi laborator"),
+                        );
+                    });
+
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.report_open_after,
+                            lang.pick(
+                                "Open PDF automatically in system viewer after saving",
+                                "Deschide automat PDF-ul după salvare",
+                            ),
+                        );
+                    }
+                });
+            } else {
+                // Presets + Max Page Cap + Search Bar
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    ui.label(RichText::new(lang.pick("Presets:", "Presetări:")).size(11.0).color(pal.muted));
+                    let t = self.report_opts.title.clone();
+                    let a = self.report_opts.author.clone();
+                    let n = self.report_opts.extra_notes.clone();
+                    if ui
+                        .add(flat_button(lang.pick("Standard", "Standard"), pal.text, pal.panel_alt, pal.border))
+                        .clicked()
+                    {
+                        self.report_opts = ReportOptions {
+                            title: t.clone(),
+                            author: a.clone(),
+                            extra_notes: n.clone(),
+                            advanced_mode: true,
+                            ..ReportOptions::preset_standard()
+                        };
+                    }
+                    if ui
+                        .add(flat_button(
+                            lang.pick("Everything (Max Detail)", "Totul (Detaliu Maxim)"),
+                            pal.accent,
+                            pal.accent_soft,
+                            pal.accent,
+                        ))
+                        .clicked()
+                    {
+                        self.report_opts = ReportOptions::preset_exhaustive(t.clone(), a.clone(), n.clone());
+                    }
+                    if ui
+                        .add(flat_button(
+                            lang.pick("B&W Laser Crisp", "Alb-Negru Laser"),
+                            pal.text,
+                            pal.panel_alt,
+                            pal.border,
+                        ))
+                        .clicked()
+                    {
+                        self.report_opts = ReportOptions::preset_bw_print(t.clone(), a.clone(), n.clone());
+                    }
+                    if ui
+                        .add(flat_button(
+                            lang.pick("Minimal (1 pg)", "Minimal (1 pag.)"),
+                            pal.muted,
+                            pal.panel_alt,
+                            pal.border,
+                        ))
+                        .clicked()
+                    {
+                        self.report_opts = ReportOptions::preset_minimal(t, a, n);
+                    }
+
+                    ui.separator();
+                    ui.label(RichText::new(lang.pick("Max pages:", "Max pag.:")).size(11.0).color(pal.muted));
+                    let mut mp = self.report_opts.max_pages.clamp(1, report_pdf::MAX_REPORT_PAGES);
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut mp)
+                                .range(1..=report_pdf::MAX_REPORT_PAGES)
+                                .speed(1.0),
+                        )
+                        .changed()
+                    {
+                        self.report_opts.max_pages = mp;
+                    }
                 });
 
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.report_open_after,
-                        lang.pick(
-                            "Open PDF automatically in system viewer after saving",
-                            "Deschide automat PDF-ul după salvare",
-                        ),
+                ui.add_space(4.0);
+                // Search Bar across all Advanced PDF options
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.report_search)
+                            .desired_width(ui.available_width() - 62.0)
+                            .hint_text(lang.pick(
+                                "Search options (e.g. sweep, element, B&W, charge, gas, SDS, related, molarity, delta)...",
+                                "Caută opțiuni (ex. element, alb-negru, sarcină, gaz, FDS, reacții, randament)...",
+                            )),
                     );
-                }
-            });
+                    if ui
+                        .add_enabled(
+                            !self.report_search.is_empty(),
+                            flat_button(lang.pick("Clear", "Golește"), pal.muted, pal.panel_alt, pal.border),
+                        )
+                        .clicked()
+                    {
+                        self.report_search.clear();
+                    }
+                });
 
-            ui.add_space(6.0);
+                ui.add_space(4.0);
+                let q_norm = i18n::fold_diacritics(self.report_search.trim()).to_lowercase();
+                let matches_q = |en: &str, ro: &str, kw: &str| -> bool {
+                    if q_norm.is_empty() {
+                        return true;
+                    }
+                    let hay = format!("{} {} {}", en, ro, kw);
+                    let hay_fold = i18n::fold_diacritics(&hay).to_lowercase();
+                    q_norm.split_whitespace().all(|tok| hay_fold.contains(tok))
+                };
+
+                let mut matched_opts = 0usize;
+                let total_opts = 49usize;
+
+                egui::Frame {
+                    fill: pal.panel_alt,
+                    stroke: Stroke::new(1.0_f32, pal.border),
+                    corner_radius: CornerRadius::same(4),
+                    inner_margin: Margin::symmetric(8, 6),
+                    ..Default::default()
+                }
+                .show(ui, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("pdf_adv_opts_scroll")
+                        .max_height(265.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let opts = &mut self.report_opts;
+
+                            // Helper to draw searchable checkbox
+                            let adv_chk = |ui: &mut egui::Ui,
+                                           matched: &mut usize,
+                                           flag: &mut bool,
+                                           enabled: bool,
+                                           en: &str,
+                                           ro: &str,
+                                           kw: &str| {
+                                if matches_q(en, ro, kw) {
+                                    *matched += 1;
+                                    ui.add_enabled(enabled, egui::Checkbox::new(flag, lang.pick(en, ro)));
+                                }
+                            };
+
+                            // Helper to draw searchable step selector
+                            let adv_steps = |ui: &mut egui::Ui,
+                                             matched: &mut usize,
+                                             val: &mut usize,
+                                             choices: &[usize],
+                                             enabled: bool,
+                                             en: &str,
+                                             ro: &str,
+                                             kw: &str| {
+                                if !matches_q(en, ro, kw) {
+                                    return;
+                                }
+                                *matched += 1;
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        ui.label(RichText::new(lang.pick(en, ro)).size(11.3).color(pal.text));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            for &c in choices.iter().rev() {
+                                                let active = *val == c;
+                                                let lbl = if c == 0 {
+                                                    lang.pick("Off", "Oprit").to_owned()
+                                                } else {
+                                                    c.to_string()
+                                                };
+                                                let b = egui::Button::new(
+                                                    RichText::new(&lbl)
+                                                        .size(10.6)
+                                                        .color(if active { Color32::WHITE } else { pal.muted }),
+                                                )
+                                                .fill(if active { pal.accent } else { pal.panel })
+                                                .stroke(Stroke::new(1.0_f32, if active { pal.accent } else { pal.border }))
+                                                .corner_radius(CornerRadius::same(2))
+                                                .min_size(Vec2::new(28.0, 18.0));
+                                                if ui.add(b).clicked() {
+                                                    *val = c;
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
+                            };
+
+                            let draw_grp = |ui: &mut egui::Ui, en: &str, ro: &str| {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(lang.pick(en, ro))
+                                        .size(10.4)
+                                        .strong()
+                                        .color(pal.accent),
+                                );
+                            };
+
+                            // Group 1: Contrast, Print Typography & Page Layout
+                            if [
+                                ("Ultra-High Contrast B&W Laser Monochrome", "Monocrom Alb-Negru Laser Contrast Maxim", "contrast monochrome bw laser print ink"),
+                                ("Full cell grid borders on all tables", "Borduri complete celule pe toate tabelele", "grid borders table lines"),
+                                ("Compact dense margins (more rows per page)", "Margini compacte dense (mai multe rânduri/pagină)", "compact dense margins spacing"),
+                                ("Large Print font scale (+16% readability)", "Font mare (+16% lizibilitate)", "large print font readability accessibility"),
+                                ("Repeat T / P / timestamp on every page header", "Repetă T / P / data în antetul fiecărei pagini", "running header timestamp repeat"),
+                                ("Add Verification & Signature sign-off block", "Bloc semnături și verificare laborator", "signature verification instructor lab"),
+                            ].iter().any(|(e, r, k)| matches_q(e, r, k)) {
+                                draw_grp(ui, "1. CONTRAST, PRINT TYPOGRAPHY & PAGE LAYOUT", "1. CONTRAST, TIPOGRAFIE ȘI PAGINARE");
+                                adv_chk(ui, &mut matched_opts, &mut opts.monochrome_bw, true, "Ultra-High Contrast B&W Laser Monochrome", "Monocrom Alb-Negru Laser Contrast Maxim", "contrast monochrome bw laser print ink");
+                                adv_chk(ui, &mut matched_opts, &mut opts.table_grid_borders, true, "Full cell grid borders on all tables", "Borduri complete celule pe toate tabelele", "grid borders table lines");
+                                adv_chk(ui, &mut matched_opts, &mut opts.compact_margins, true, "Compact dense margins (more rows per page)", "Margini compacte dense (mai multe rânduri/pagină)", "compact dense margins spacing");
+                                adv_chk(ui, &mut matched_opts, &mut opts.large_print, true, "Large Print font scale (+16% readability)", "Font mare (+16% lizibilitate)", "large print font readability accessibility");
+                                adv_chk(ui, &mut matched_opts, &mut opts.repeat_masthead_meta, true, "Repeat T / P / timestamp on every page header", "Repetă T / P / data în antetul fiecărei pagini", "running header timestamp repeat");
+                                adv_chk(ui, &mut matched_opts, &mut opts.show_signature_block, true, "Add Verification & Signature sign-off block", "Bloc semnături și verificare laborator", "signature verification instructor lab");
+                            }
+
+                            // Group 2: Equation & Stoichiometric Identities
+                            if [
+                                ("Include Balanced Equation card", "Include cardul Ecuație Egalată", "equation balanced formula"),
+                                ("Show Temperature, Pressure & Yield line", "Afișează linie Temperatură, Presiune și Randament", "temperature pressure yield conditions"),
+                                ("Show Reaction Category, Catalog Conditions & Observations", "Afișează Categorie, Condiții și Observații", "category observations catalog"),
+                                ("Show Underdetermined DOF / Nullspace math note", "Afișează notă matematică DOF / sistem nedeterminat", "dof nullspace math"),
+                                ("List full chemical names under equation", "Listează numele complete ale speciilor sub ecuație", "species names chemicals formula"),
+                                ("Charge Balance Verification (LHS vs RHS charge)", "Verificare Bilanț Sarcină Electrică (LHS vs RHS)", "charge ionic redox conservation"),
+                                ("Molar Equivalence Ratio Matrix (mol col / mol row)", "Matrice Rapoarte de Echivalență Molară", "ratio matrix molar equivalence"),
+                            ].iter().any(|(e, r, k)| matches_q(e, r, k)) {
+                                draw_grp(ui, "2. BALANCED EQUATION, CHARGES & RATIO MATRIX", "2. ECUAȚIE EGALATĂ, SARCINI ȘI MATRICE RAPOARTE");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_equation_section, true, "Include Balanced Equation card", "Include cardul Ecuație Egalată", "equation balanced formula");
+                                adv_chk(ui, &mut matched_opts, &mut opts.eq_show_conditions, opts.include_equation_section, "Show Temperature, Pressure & Yield line", "Afișează linie Temperatură, Presiune și Randament", "temperature pressure yield conditions");
+                                adv_chk(ui, &mut matched_opts, &mut opts.eq_show_category_obs, opts.include_equation_section, "Show Reaction Category, Catalog Conditions & Observations", "Afișează Categorie, Condiții și Observații", "category observations catalog");
+                                adv_chk(ui, &mut matched_opts, &mut opts.eq_show_dof_note, opts.include_equation_section, "Show Underdetermined DOF / Nullspace math note", "Afișează notă matematică DOF / sistem nedeterminat", "dof nullspace math");
+                                adv_chk(ui, &mut matched_opts, &mut opts.eq_show_species_names, opts.include_equation_section, "List full chemical names under equation", "Listează numele complete ale speciilor sub ecuație", "species names chemicals formula");
+                                adv_chk(ui, &mut matched_opts, &mut opts.eq_show_ionic_charges, opts.include_equation_section, "Charge Balance Verification (LHS vs RHS charge)", "Verificare Bilanț Sarcină Electrică (LHS vs RHS)", "charge ionic redox conservation");
+                                adv_chk(ui, &mut matched_opts, &mut opts.eq_show_stoich_ratios, opts.include_equation_section, "Molar Equivalence Ratio Matrix (mol col / mol row)", "Matrice Rapoarte de Echivalență Molară", "ratio matrix molar equivalence");
+                            }
+
+                            // Group 3: Experimental KPIs & Thermodynamics
+                            if [
+                                ("Include Experimental KPIs & Energetics strip", "Include secțiunea KPI Energetică", "kpi energetics thermo"),
+                                ("KPI: Limiting Reagent", "KPI: Reactant Limitant", "limiting reagent"),
+                                ("KPI: Reaction Extent xi (mol)", "KPI: Avansare Reacție xi (mol)", "extent xi moles"),
+                                ("KPI: Standard Enthalpy dH°", "KPI: Entalpie Standard dH°", "enthalpy dh thermo"),
+                                ("KPI: Total Heat q (kJ)", "KPI: Căldură Totală q (kJ)", "heat q exothermic endothermic"),
+                                ("KPI: Total Gas Evolved (L)", "KPI: Gaz Degajat Total (L)", "gas volume"),
+                                ("KPI: Estimated Aqueous dT & Final pH", "KPI: Estimare dT și pH Final", "ph delta temperature aqueous"),
+                                ("KPI: Gibbs dG°, Entropy dS° & Keq estimate", "KPI: Energie Gibbs dG°, Entropie dS° și Keq", "gibbs dg entropy ds keq equilibrium"),
+                                ("Show Experimental Warnings box", "Afișează caseta de Avertizări Experimentale", "warnings alerts notes"),
+                                ("Heat Energy Unit Conversion Strip (kJ, J, kcal, Wh, BTU)", "Conversii Unități Energie (kJ, J, kcal, Wh, BTU)", "conversions kcal joule btu wh"),
+                            ].iter().any(|(e, r, k)| matches_q(e, r, k)) {
+                                draw_grp(ui, "3. EXPERIMENTAL KPIs, THERMODYNAMICS & UNITS", "3. INDICATORI KPI, TERMODINAMICĂ ȘI UNITĂȚI");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_energetics, has_exp, "Include Experimental KPIs & Energetics strip", "Include secțiunea KPI Energetică", "kpi energetics thermo");
+                                let en_kpi = has_exp && opts.include_energetics;
+                                adv_chk(ui, &mut matched_opts, &mut opts.kpi_limiting, en_kpi, "KPI: Limiting Reagent", "KPI: Reactant Limitant", "limiting reagent");
+                                adv_chk(ui, &mut matched_opts, &mut opts.kpi_extent, en_kpi, "KPI: Reaction Extent xi (mol)", "KPI: Avansare Reacție xi (mol)", "extent xi moles");
+                                adv_chk(ui, &mut matched_opts, &mut opts.kpi_enthalpy, en_kpi, "KPI: Standard Enthalpy dH°", "KPI: Entalpie Standard dH°", "enthalpy dh thermo");
+                                adv_chk(ui, &mut matched_opts, &mut opts.kpi_heat_q, en_kpi, "KPI: Total Heat q (kJ)", "KPI: Căldură Totală q (kJ)", "heat q exothermic endothermic");
+                                adv_chk(ui, &mut matched_opts, &mut opts.kpi_gas_vol, en_kpi, "KPI: Total Gas Evolved (L)", "KPI: Gaz Degajat Total (L)", "gas volume");
+                                adv_chk(ui, &mut matched_opts, &mut opts.kpi_aqueous_tp, en_kpi, "KPI: Estimated Aqueous dT & Final pH", "KPI: Estimare dT și pH Final", "ph delta temperature aqueous");
+                                adv_chk(ui, &mut matched_opts, &mut opts.kpi_gibbs_entropy, en_kpi, "KPI: Gibbs dG°, Entropy dS° & Keq estimate", "KPI: Energie Gibbs dG°, Entropie dS° și Keq", "gibbs dg entropy ds keq equilibrium");
+                                adv_chk(ui, &mut matched_opts, &mut opts.kpi_warnings, en_kpi, "Show Experimental Warnings box", "Afișează caseta de Avertizări Experimentale", "warnings alerts notes");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_heat_unit_conversions, en_kpi, "Heat Energy Unit Conversion Strip (kJ, J, kcal, Wh, BTU)", "Conversii Unități Energie (kJ, J, kcal, Wh, BTU)", "conversions kcal joule btu wh");
+                            }
+
+                            // Group 4: Stoichiometry, Atom & Phase Audits
+                            if [
+                                ("Include Main Stoichiometry & Mass Balance Table", "Include Tabel Principal Stoechiometrie și Masă", "stoichiometry table mass balance"),
+                                ("Stoich Columns: Initial (mol, g)", "Coloane Stoech.: Inițial (mol, g)", "initial moles grams"),
+                                ("Stoich Columns: Change d(mol)", "Coloane Stoech.: Variație d(mol)", "delta change reaction"),
+                                ("Stoich Columns: Final (mol, g)", "Coloane Stoech.: Final (mol, g)", "final output moles grams"),
+                                ("Mass Conservation Verification Footer", "Subsol Verificare Conservarea Masei", "conservation mass in out"),
+                                ("Theoretical (100%) vs Actual Yield Comparison Table", "Tabel Comparativ Randament Teoretic (100%) vs Real", "theoretical actual yield loss"),
+                                ("Element-by-Element Atom & Mass Conservation Audit", "Audit Conservare Atomică și de Masă pe Element", "atom audit conservation balance elements"),
+                                ("Gas Phase Table: V(T,P), V_STP, Partial P (kPa), Mole Frac, Density", "Tabel Fază Gazoasă: V(T,P), V_CN, P Parțială, Densitate", "gas stp partial pressure density mole fraction"),
+                                ("Aqueous Speciation & Init/Final Molarity [M] Table", "Speciație Apoasă și Molaritate Inițială/Finală [M]", "aqueous molarity concentration speciation"),
+                            ].iter().any(|(e, r, k)| matches_q(e, r, k)) {
+                                draw_grp(ui, "4. STOICHIOMETRY, ATOM AUDITS & PHASE ANALYSIS", "4. STOECHIOMETRIE, AUDIT ATOMIC ȘI FAZE");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_stoich, has_exp, "Include Main Stoichiometry & Mass Balance Table", "Include Tabel Principal Stoechiometrie și Masă", "stoichiometry table mass balance");
+                                let en_st = has_exp && opts.include_stoich;
+                                adv_chk(ui, &mut matched_opts, &mut opts.stoich_show_initial, en_st, "Stoich Columns: Initial (mol, g)", "Coloane Stoech.: Inițial (mol, g)", "initial moles grams");
+                                adv_chk(ui, &mut matched_opts, &mut opts.stoich_show_delta, en_st, "Stoich Columns: Change d(mol)", "Coloane Stoech.: Variație d(mol)", "delta change reaction");
+                                adv_chk(ui, &mut matched_opts, &mut opts.stoich_show_final, en_st, "Stoich Columns: Final (mol, g)", "Coloane Stoech.: Final (mol, g)", "final output moles grams");
+                                adv_chk(ui, &mut matched_opts, &mut opts.stoich_show_mass_footer, en_st, "Mass Conservation Verification Footer", "Subsol Verificare Conservarea Masei", "conservation mass in out");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_stoich_theoretical_diff, has_exp, "Theoretical (100%) vs Actual Yield Comparison Table", "Tabel Comparativ Randament Teoretic (100%) vs Real", "theoretical actual yield loss");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_atom_balance_audit, true, "Element-by-Element Atom & Mass Conservation Audit", "Audit Conservare Atomică și de Masă pe Element", "atom audit conservation balance elements");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_gas_analysis, has_exp, "Gas Phase Table: V(T,P), V_STP, Partial P (kPa), Mole Frac, Density", "Tabel Fază Gazoasă: V(T,P), V_CN, P Parțială, Densitate", "gas stp partial pressure density mole fraction");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_solution_prep_notes, has_exp, "Aqueous Speciation & Init/Final Molarity [M] Table", "Speciație Apoasă și Molaritate Inițială/Finală [M]", "aqueous molarity concentration speciation");
+                            }
+
+                            // Group 5: Vector Diagrams
+                            if [
+                                ("Include Vector Diagrams section", "Include secțiunea Diagrame Vectoriale", "diagrams charts vector"),
+                                ("Render BOTH Moles & Grams stoichiometry bar charts", "Include AMBELE grafice de bare (moli și grame)", "both moles grams bars chart"),
+                                ("Plot primary bar chart in Grams (instead of Moles)", "Grafic principal în Grame (în loc de Moli)", "grams bars units chart"),
+                                ("Reaction Energy Coordinate curve (Ea & dH°)", "Diagramă Energetică a Reacției (Ea și dH°)", "energy coordinate profile curve"),
+                                ("Elemental Mass % Stacked Composition Chart per species", "Grafic Compoziție Procentuală Elementală per specie", "stacked elemental percent chart"),
+                                ("Product Yield vs Reaction Yield % Curve", "Grafic Masă Produs vs Randament %", "yield curve plot response"),
+                            ].iter().any(|(e, r, k)| matches_q(e, r, k)) {
+                                draw_grp(ui, "5. VECTOR DIAGRAMS & PLOTS", "5. DIAGRAME VECTORIALE ȘI GRAFICE");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_diagrams, has_exp, "Include Vector Diagrams section", "Include secțiunea Diagrame Vectoriale", "diagrams charts vector");
+                                let en_dg = has_exp && opts.include_diagrams;
+                                adv_chk(ui, &mut matched_opts, &mut opts.diag_include_both_mol_and_g, en_dg, "Render BOTH Moles & Grams stoichiometry bar charts", "Include AMBELE grafice de bare (moli și grame)", "both moles grams bars chart");
+                                adv_chk(ui, &mut matched_opts, &mut opts.chart_in_grams, en_dg && !opts.diag_include_both_mol_and_g, "Plot primary bar chart in Grams (instead of Moles)", "Grafic principal în Grame (în loc de Moli)", "grams bars units chart");
+                                adv_chk(ui, &mut matched_opts, &mut opts.diag_energy_profile, en_dg, "Reaction Energy Coordinate curve (Ea & dH°)", "Diagramă Energetică a Reacției (Ea și dH°)", "energy coordinate profile curve");
+                                adv_chk(ui, &mut matched_opts, &mut opts.diag_element_composition_bars, en_dg, "Elemental Mass % Stacked Composition Chart per species", "Grafic Compoziție Procentuală Elementală per specie", "stacked elemental percent chart");
+                                adv_chk(ui, &mut matched_opts, &mut opts.diag_equivalence_curve, en_dg, "Product Yield vs Reaction Yield % Curve", "Grafic Masă Produs vs Randament %", "yield curve plot response");
+                            }
+
+                            // Group 6: Parametric Multi-Page Sweeps
+                            if [
+                                ("Yield Sensitivity Sweep (1%..100%) rows", "Analiză Sensibilitate Randament (1%..100%) rânduri", "sweep yield sensitivity multi page rows"),
+                                ("Isobaric Temperature Sweep (0..250 °C) rows", "Analiză Izobară Temperatură (0..250 °C) rânduri", "sweep temperature isobaric kelvin gas rows"),
+                                ("Isothermal Pressure Sweep (0.25..10 atm) rows", "Analiză Izotermă Presiune (0.25..10 atm) rânduri", "sweep pressure isothermal bar kpa rows"),
+                                ("Equivalence / Titration Curve (0.1x..2.0x reactant) rows", "Curbă Echivalență / Titrare (0.1x..2.0x reactant) rânduri", "sweep titration equivalence limiting curve"),
+                                ("Batch Scale-Up Schedule (0.1x..100x mass/heat) rows", "Scalare Șarjă (0.1x..100x masă/căldură) rânduri", "sweep scaleup reactor batch heat duty"),
+                            ].iter().any(|(e, r, k)| matches_q(e, r, k)) {
+                                draw_grp(ui, "6. PARAMETRIC SWEEPS & SENSITIVITY TABLES (MULTI-PAGE)", "6. ANALIZE PARAMETRICE ȘI TABELE MULTI-PAGINĂ");
+                                adv_steps(ui, &mut matched_opts, &mut opts.sweep_yield_steps, &[0, 10, 50, 100, 250, 500], has_exp, "Yield Sensitivity Sweep (1%..100%) rows", "Analiză Sensibilitate Randament (1%..100%) rânduri", "sweep yield sensitivity multi page rows");
+                                adv_steps(ui, &mut matched_opts, &mut opts.sweep_temp_steps, &[0, 10, 50, 100, 250, 500], has_exp, "Isobaric Temperature Sweep (0..250 °C) rows", "Analiză Izobară Temperatură (0..250 °C) rânduri", "sweep temperature isobaric kelvin gas rows");
+                                adv_steps(ui, &mut matched_opts, &mut opts.sweep_pressure_steps, &[0, 10, 50, 100, 250, 500], has_exp, "Isothermal Pressure Sweep (0.25..10 atm) rows", "Analiză Izotermă Presiune (0.25..10 atm) rânduri", "sweep pressure isothermal bar kpa rows");
+                                adv_steps(ui, &mut matched_opts, &mut opts.sweep_equiv_steps, &[0, 10, 50, 100, 250, 500], has_exp && !self.inputs.is_empty(), "Equivalence / Titration Curve (0.1x..2.0x reactant) rows", "Curbă Echivalență / Titrare (0.1x..2.0x reactant) rânduri", "sweep titration equivalence limiting curve");
+                                adv_steps(ui, &mut matched_opts, &mut opts.sweep_scale_steps, &[0, 10, 25, 50, 100, 250], has_exp, "Batch Scale-Up Schedule (0.1x..100x mass/heat) rows", "Scalare Șarjă (0.1x..100x masă/căldură) rânduri", "sweep scaleup reactor batch heat duty");
+                            }
+
+                            // Group 7: Elements, Substances, Safety & Related Network
+                            if [
+                                ("Elemental Mass Breakdown tables per reactant/product", "Compoziție Masică Elementală per reactant/produs", "elemental composition mass percent breakdown"),
+                                ("Full IUPAC Periodic Element Dossiers (Z, e-, EN, radii, IE1, summary)", "Fișe Tehnice IUPAC Elemente Participante", "iupac element dossier periodic electronegativity ionization discovery"),
+                                ("Compact Reagent Safety & Hazards summary table", "Tabel Rezumat Proprietăți și Pericole Reactivi", "safety hazards summary table"),
+                                ("Deep Substance Reference Sheets (dHf°, S°, mp/bp, pKa/pKb, aliases, notes)", "Fișe Detaliate Substanțe (dHf°, S°, mp/bp, pKa/pKb, note)", "substance dossier reference thermodynamic aliases"),
+                                ("Individual Per-Reagent SDS Safety & Handling Cards", "Fișe Individuale de Siguranță și Manipulare FDS", "sds safety handling ppe cards"),
+                                ("Related Catalog Reaction Pathways (shared participants)", "Reacții Înrudite din Catalog (participanți comuni)", "related reactions catalog network cross reference multi page"),
+                            ].iter().any(|(e, r, k)| matches_q(e, r, k)) {
+                                draw_grp(ui, "7. ELEMENTAL DOSSIERS, SUBSTANCE SHEETS & RELATED NETWORK", "7. FIȘE ELEMENTE, SUBSTANȚE, FDS ȘI REACȚII ÎNRUDITE");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_formula_element_breakdown, true, "Elemental Mass Breakdown tables per reactant/product", "Compoziție Masică Elementală per reactant/produs", "elemental composition mass percent breakdown");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_element_dossiers, true, "Full IUPAC Periodic Element Dossiers (Z, e-, EN, radii, IE1, summary)", "Fișe Tehnice IUPAC Elemente Participante", "iupac element dossier periodic electronegativity ionization discovery");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_hazards, true, "Compact Reagent Safety & Hazards summary table", "Tabel Rezumat Proprietăți și Pericole Reactivi", "safety hazards summary table");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_substance_dossiers, true, "Deep Substance Reference Sheets (dHf°, S°, mp/bp, pKa/pKb, aliases, notes)", "Fișe Detaliate Substanțe (dHf°, S°, mp/bp, pKa/pKb, note)", "substance dossier reference thermodynamic aliases");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_sds_safety_cards, true, "Individual Per-Reagent SDS Safety & Handling Cards", "Fișe Individuale de Siguranță și Manipulare FDS", "sds safety handling ppe cards");
+                                adv_steps(ui, &mut matched_opts, &mut opts.related_reactions_limit, &[0, 25, 100, 500, 1500], true, "Related Catalog Reaction Pathways (shared participants)", "Reacții Înrudite din Catalog (participanți comuni)", "related reactions catalog network cross reference multi page");
+                            }
+
+                            // Group 8: AI & Lab Widgets
+                            if [
+                                ("Include AI Reaction Explanation box", "Include Explicația AI a Reacției", "ai explanation qwen llm"),
+                                ("Include Lab Widgets section", "Include secțiunea Widgeturi Laborator", "widgets notebook sidebar"),
+                                ("Widgets: Custom Data Tables", "Widgeturi: Tabele de Date", "widget data table rows"),
+                                ("Widgets: Lab Notes", "Widgeturi: Notițe de Laborator", "widget notes text"),
+                                ("Widgets: Safety / Procedure Checklists", "Widgeturi: Liste de Verificare", "widget checklists todo"),
+                                ("Widgets: Quick Reagents Inventory Rack", "Widgeturi: Raft Reactivi Rapizi", "widget reagents inventory molarity"),
+                                ("Widgets: Pinned Reactions List", "Widgeturi: Reacții Fixate", "widget pinned reactions"),
+                            ].iter().any(|(e, r, k)| matches_q(e, r, k)) {
+                                draw_grp(ui, "8. AI EXPLANATION & LAB WIDGETS", "8. EXPLICAȚIE AI ȘI WIDGETURI LABORATOR");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_ai, has_ai_text, "Include AI Reaction Explanation box", "Include Explicația AI a Reacției", "ai explanation qwen llm");
+                                adv_chk(ui, &mut matched_opts, &mut opts.include_widgets, true, "Include Lab Widgets section", "Include secțiunea Widgeturi Laborator", "widgets notebook sidebar");
+                                let en_w = opts.include_widgets;
+                                adv_chk(ui, &mut matched_opts, &mut opts.widget_include_tables, en_w, "Widgets: Custom Data Tables", "Widgeturi: Tabele de Date", "widget data table rows");
+                                adv_chk(ui, &mut matched_opts, &mut opts.widget_include_notes, en_w, "Widgets: Lab Notes", "Widgeturi: Notițe de Laborator", "widget notes text");
+                                adv_chk(ui, &mut matched_opts, &mut opts.widget_include_checklists, en_w, "Widgets: Safety / Procedure Checklists", "Widgeturi: Liste de Verificare", "widget checklists todo");
+                                adv_chk(ui, &mut matched_opts, &mut opts.widget_include_reagents, en_w, "Widgets: Quick Reagents Inventory Rack", "Widgeturi: Raft Reactivi Rapizi", "widget reagents inventory molarity");
+                                adv_chk(ui, &mut matched_opts, &mut opts.widget_include_pinned, en_w, "Widgets: Pinned Reactions List", "Widgeturi: Reacții Fixate", "widget pinned reactions");
+                            }
+
+                            if matched_opts == 0 {
+                                ui.add_space(12.0);
+                                ui.label(
+                                    RichText::new(lang.pick(
+                                        "No report options match your search filter.",
+                                        "Nicio opțiune de raport nu corespunde filtrului.",
+                                    ))
+                                    .size(11.5)
+                                    .color(pal.muted),
+                                );
+                            }
+                        });
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(match lang {
+                            Lang::En => format!("Showing {matched_opts} / {total_opts} precision options"),
+                            Lang::Ro => format!("Afișate {matched_opts} / {total_opts} opțiuni detaliate"),
+                        })
+                        .size(10.6)
+                        .color(pal.muted),
+                    );
+                    #[cfg(not(target_arch = "wasm32"))]
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.checkbox(
+                            &mut self.report_open_after,
+                            lang.pick("Open PDF after save", "Deschide PDF după salvare"),
+                        );
+                    });
+                });
+            }
+
+            ui.add_space(5.0);
             ui.label(
                 RichText::new(lang.pick(
                     "Additional Notes / Conclusions (optional)",
@@ -1309,7 +1740,7 @@ impl ChimSimApp {
             );
 
             if let Some(res) = &self.report_last_result {
-                ui.add_space(6.0);
+                ui.add_space(5.0);
                 match res {
                     Ok(info) => {
                         ui.horizontal_wrapped(|ui| {
@@ -1342,7 +1773,7 @@ impl ChimSimApp {
                 }
             }
 
-            ui.add_space(8.0);
+            ui.add_space(7.0);
             ui.horizontal(|ui| {
                 let primary_lbl = if cfg!(target_arch = "wasm32") {
                     lang.pick("Generate & Download PDF", "Generează și Descarcă PDF")
