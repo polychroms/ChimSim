@@ -2,6 +2,14 @@
 
 All notable changes to **ChimSim** are documented in this file.
 
+## [v0.10.0] - 2026-12-17
+### Added
+- **Print-Ready Chemistry Reports (PDF) — Desktop & Web (`src/report_pdf.rs`, `src/app.rs`)**: added a pure-Rust A4 PDF 1.4 report generator compiled across Linux, Windows, macOS (`-ai` & `-no-ai`), and WebAssembly (`wasm32`) with zero extra external dependencies.
+  - **One-click `PDF Report` / `Raport PDF` button** beside `AI Explain` & `Copy` in the Calculator equation card (Shift+click for instant export, or click to configure Title, Author/Lab, Filename, sections, and optional conclusions).
+  - **Publication-grade A4 print layout**: crisp white-paper typography, vector ChimSim emblem, true lowered subscripts & raised ionic charges (`CaCO₃`, `Fe³⁺`), vector reaction arrows (`→` / `⇌`), KPI energetics strip (`ΔH°`, `ΔG°`, `ΔS°`, `q`, `V_gas`, `ΔT`, `pH`), full stoichiometry & mass-conservation balance table, side-by-side vector **Stoichiometry Bar Chart** + cubic Bézier **Reaction Energy Coordinate** diagram, auto-populated **Reagent Properties & Hazard Summary**, optional **AI Explanation**, and **Lab Widgets** summary with automatic multi-page pagination (`Page X / N`).
+  - **Seamless Export**: Desktop saves automatically to `~/Downloads` (configurable) and can auto-open in the system PDF viewer; Web triggers an instant browser Blob download (`application/pdf`). Full `EN` / `RO` localization.
+- **Website Homepage & `/app` Route (`web/index.html`, `web/app.html`, `nginx.conf`)**: added a dark scientific homepage at `/` with direct links to GitHub, Desktop Releases, and the WebApp at `/app` (with root-relative `/api/...` endpoints in `src/llm_wasm.rs` and `src/community.rs`).
+
 ## [v0.9.1] - 2026-12-12
 ### Fixed
 - **Web AI Quota Hint (`src/app.rs`)**: fixed Web (`wasm32`) builds displaying Desktop's `10 explanations / 24h · Switch to Local` hint below the AI panel while the header badge accurately showed `0/5 left (24h)`. Web now consistently shows the hosted GPU `5 explanations / 24h per IP` guidance and directs users to ChimSim Desktop (`-ai`) for unlimited local inference.

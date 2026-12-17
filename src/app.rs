@@ -18,6 +18,7 @@ use crate::engine::{
 use crate::i18n::{self, Lang};
 use crate::llm::{AiBackend, LlmManager, LlmPhase, ReactionPromptInput};
 use crate::reactions;
+use crate::report_pdf::{self, ReportInput, ReportOptions};
 use crate::substances;
 use crate::types::{Phase, ReactionCategory, ReactionDef};
 use crate::ui_library::LibraryState;
@@ -292,6 +293,14 @@ pub struct ChimSimApp {
     show_community_win: bool,
     show_creator_win: bool,
     show_rxn_creator_win: bool,
+    show_report_win: bool,
+    report_opts: ReportOptions,
+    report_filename: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    report_dir: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    report_open_after: bool,
+    report_last_result: Option<Result<String, String>>,
     pending_community_sync: bool,
     pending_auth_refresh: bool,
     server_url_buf: String,
@@ -418,6 +427,14 @@ impl ChimSimApp {
             show_community_win: false,
             show_creator_win: false,
             show_rxn_creator_win: false,
+            show_report_win: false,
+            report_opts: ReportOptions::default(),
+            report_filename: String::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            report_dir: report_pdf::default_output_dir().to_string_lossy().into_owned(),
+            #[cfg(not(target_arch = "wasm32"))]
+            report_open_after: true,
+            report_last_result: None,
             pending_community_sync: false,
             pending_auth_refresh: false,
             server_url_buf,
@@ -1005,6 +1022,370 @@ impl ChimSimApp {
                 }
             }
         });
+    }
+
+    fn prepare_report_defaults(&mut self, eq: &BalancedEquation) {
+        let lang = self.lang;
+        self.report_opts.title = self
+            .active_reaction
+            .map(|r| lang.reaction_name(r).to_owned())
+            .unwrap_or_else(|| eq.format_plain(false));
+        self.report_filename = report_pdf::default_filename(eq);
+        self.report_opts.chart_in_grams = self.chart_unit == ChartUnit::Grams;
+        self.report_last_result = None;
+    }
+
+    fn export_current_pdf_report(&mut self) {
+        let lang = self.lang;
+        let Some(eq) = self.balanced.as_ref() else {
+            let msg = lang
+                .pick(
+                    "No balanced equation active to export.",
+                    "Nicio ecuație egalată activă de exportat.",
+                )
+                .to_owned();
+            self.report_last_result = Some(Err(msg.clone()));
+            self.set_toast(msg);
+            return;
+        };
+
+        let rxn_name = self.active_reaction.map(|r| lang.reaction_name(r));
+        let rxn_cat = self.active_reaction.map(|r| r.category);
+        let rxn_cond = self.active_reaction.map(|r| lang.reaction_conditions(r));
+        let rxn_obs = self.active_reaction.map(|r| lang.reaction_observations(r));
+        let ai_out = if AI_COMPILED {
+            let out = self.llm.output().trim();
+            if out.is_empty() { None } else { Some(out) }
+        } else {
+            None
+        };
+
+        let fname = if self.report_filename.trim().is_empty() {
+            report_pdf::default_filename(eq)
+        } else {
+            report_pdf::sanitize_filename(&self.report_filename)
+        };
+        self.report_filename = fname.clone();
+
+        let pdf_bytes = report_pdf::build_pdf(&ReportInput {
+            balanced: eq,
+            experiment: self.experiment.as_ref(),
+            reaction_name: rxn_name,
+            reaction_category: rxn_cat,
+            reaction_conditions: rxn_cond,
+            reaction_observations: rxn_obs,
+            temp_c: self.temp_c,
+            pressure_atm: self.pressure_atm,
+            yield_pct: self.yield_pct,
+            ai_explanation: ai_out,
+            widgets: self.widgets.widgets(),
+            lang,
+            opts: &self.report_opts,
+        });
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            match report_pdf::trigger_browser_download(&pdf_bytes, &fname) {
+                Ok(saved_name) => {
+                    let kb = pdf_bytes.len() as f64 / 1024.0;
+                    let msg = match lang {
+                        Lang::En => format!("Downloaded {saved_name} ({kb:.1} KB)"),
+                        Lang::Ro => format!("Descărcat {saved_name} ({kb:.1} KB)"),
+                    };
+                    self.report_last_result = Some(Ok(msg.clone()));
+                    self.set_toast(msg);
+                }
+                Err(err) => {
+                    self.report_last_result = Some(Err(err.clone()));
+                    self.set_toast(err);
+                }
+            }
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dir = if self.report_dir.trim().is_empty() {
+                report_pdf::default_output_dir()
+            } else {
+                std::path::PathBuf::from(self.report_dir.trim())
+            };
+            match report_pdf::save_pdf_file(&pdf_bytes, &dir, &fname, self.report_open_after) {
+                Ok(path) => {
+                    let kb = pdf_bytes.len() as f64 / 1024.0;
+                    let p_str = path.to_string_lossy().into_owned();
+                    let toast = match lang {
+                        Lang::En => format!("Saved PDF report ({kb:.1} KB): {fname}"),
+                        Lang::Ro => format!("Raport PDF salvat ({kb:.1} KB): {fname}"),
+                    };
+                    self.report_last_result = Some(Ok(p_str));
+                    self.set_toast(toast);
+                }
+                Err(err) => {
+                    self.report_last_result = Some(Err(err.clone()));
+                    self.set_toast(err);
+                }
+            }
+        }
+    }
+
+    fn draw_report_window(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let lang = self.lang;
+        let mut open = self.show_report_win;
+        let mut close_clicked = false;
+        let mut do_export = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut copy_saved_path: Option<String> = None;
+        let has_ai_text = AI_COMPILED && !self.llm.output().trim().is_empty();
+        let has_exp = self.experiment.is_some();
+
+        egui::Window::new(lang.pick(
+            "Print-Ready Chemistry Report (PDF)",
+            "Raport Chimic Gata de Tipărit (PDF)",
+        ))
+        .id(egui::Id::new("pdf_report_window"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(500.0)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new(lang.pick(
+                    "Automatically compiles an A4 print-ready laboratory PDF report with formatted formulas, stoichiometry balance, energetics, vector diagrams, safety hazards, AI summary, and lab widgets.",
+                    "Generează automat un raport de laborator A4 gata de tipărit (PDF) cu formule formatate, stoechiometrie, energetică, diagrame vectoriale, pericole, rezumat AI și widgeturi de laborator.",
+                ))
+                .size(11.3)
+                .color(pal.muted),
+            );
+            ui.add_space(6.0);
+
+            egui::Grid::new("pdf_report_fields_grid")
+                .num_columns(2)
+                .spacing([8.0, 5.0])
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(lang.pick("Report Title", "Titlu raport"))
+                            .size(11.4)
+                            .color(pal.muted),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.report_opts.title)
+                            .desired_width(355.0)
+                            .hint_text(lang.pick("Chemistry Experiment Report", "Raport Experiment Chimic")),
+                    );
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(lang.pick("Author / Lab", "Autor / Lab."))
+                            .size(11.4)
+                            .color(pal.muted),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.report_opts.author)
+                            .desired_width(355.0)
+                            .hint_text(lang.pick("Optional (name, class, or lab group)", "Opțional (nume, clasă sau grupă)")),
+                    );
+                    ui.end_row();
+
+                    ui.label(
+                        RichText::new(lang.pick("Filename", "Nume fișier"))
+                            .size(11.4)
+                            .color(pal.muted),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.report_filename)
+                            .font(FontId::new(11.4, FontFamily::Monospace))
+                            .desired_width(355.0)
+                            .hint_text("ChimSim-Report.pdf"),
+                    );
+                    ui.end_row();
+
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        ui.label(
+                            RichText::new(lang.pick("Save Folder", "Folder salvare"))
+                                .size(11.4)
+                                .color(pal.muted),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.report_dir)
+                                .font(FontId::new(11.2, FontFamily::Monospace))
+                                .desired_width(355.0),
+                        );
+                        ui.end_row();
+                    }
+                });
+
+            ui.add_space(6.0);
+            egui::Frame {
+                fill: pal.panel_alt,
+                stroke: Stroke::new(1.0_f32, pal.border),
+                corner_radius: CornerRadius::same(4),
+                inner_margin: Margin::symmetric(10, 7),
+                ..Default::default()
+            }
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(lang.pick("SECTIONS INCLUDED", "SECȚIUNI INCLUSE"))
+                        .size(10.2)
+                        .strong()
+                        .color(pal.muted),
+                );
+                ui.add_space(3.0);
+                ui.columns(2, |cols| {
+                    cols[0].add_enabled(
+                        has_exp,
+                        egui::Checkbox::new(
+                            &mut self.report_opts.include_energetics,
+                            lang.pick("Energetics & KPI readouts", "Energetică și indicatori KPI"),
+                        ),
+                    );
+                    cols[0].add_enabled(
+                        has_exp,
+                        egui::Checkbox::new(
+                            &mut self.report_opts.include_stoich,
+                            lang.pick("Stoichiometry & mass table", "Tabel stoechiometrie și masă"),
+                        ),
+                    );
+                    cols[0].add_enabled(
+                        has_exp,
+                        egui::Checkbox::new(
+                            &mut self.report_opts.include_diagrams,
+                            lang.pick("Vector charts (bars + energy)", "Diagrame vectoriale (bare + energie)"),
+                        ),
+                    );
+
+                    cols[1].checkbox(
+                        &mut self.report_opts.include_hazards,
+                        lang.pick("Reagent safety & hazards", "Siguranță și pericole reactivi"),
+                    );
+                    cols[1].add_enabled(
+                        has_ai_text,
+                        egui::Checkbox::new(
+                            &mut self.report_opts.include_ai,
+                            if has_ai_text {
+                                lang.pick("AI explanation", "Explicație AI")
+                            } else {
+                                lang.pick("AI explanation (run AI first)", "Explicație AI (rulează AI întâi)")
+                            },
+                        ),
+                    );
+                    cols[1].checkbox(
+                        &mut self.report_opts.include_widgets,
+                        lang.pick("Lab notes & widget tables", "Notițe și widgeturi laborator"),
+                    );
+                });
+
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.report_open_after,
+                        lang.pick(
+                            "Open PDF automatically in system viewer after saving",
+                            "Deschide automat PDF-ul după salvare",
+                        ),
+                    );
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(lang.pick(
+                    "Additional Notes / Conclusions (optional)",
+                    "Note suplimentare / Concluzii (opțional)",
+                ))
+                .size(11.0)
+                .color(pal.muted),
+            );
+            ui.add(
+                egui::TextEdit::multiline(&mut self.report_opts.extra_notes)
+                    .desired_rows(2)
+                    .desired_width(ui.available_width())
+                    .hint_text(lang.pick(
+                        "Procedure observations, error analysis, teacher remarks...",
+                        "Observații experimentale, analiza erorilor, concluzii...",
+                    )),
+            );
+
+            if let Some(res) = &self.report_last_result {
+                ui.add_space(6.0);
+                match res {
+                    Ok(info) => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(if cfg!(target_arch = "wasm32") {
+                                    info.clone()
+                                } else {
+                                    format!("{}: {info}", lang.pick("Saved", "Salvat"))
+                                })
+                                .size(11.0)
+                                .color(pal.ok),
+                            );
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if ui
+                                .add(flat_button(
+                                    lang.pick("Copy path", "Copiază calea"),
+                                    pal.text,
+                                    pal.panel_alt,
+                                    pal.border,
+                                ))
+                                .clicked()
+                            {
+                                copy_saved_path = Some(info.clone());
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        ui.label(RichText::new(err).size(11.0).color(pal.danger));
+                    }
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let primary_lbl = if cfg!(target_arch = "wasm32") {
+                    lang.pick("Generate & Download PDF", "Generează și Descarcă PDF")
+                } else {
+                    lang.pick("Generate & Save PDF", "Generează și Salvează PDF")
+                };
+                let gen_btn = egui::Button::new(
+                    RichText::new(primary_lbl).size(12.2).strong().color(Color32::WHITE),
+                )
+                .fill(pal.ok)
+                .stroke(Stroke::new(1.0_f32, pal.ok))
+                .corner_radius(CornerRadius::same(4))
+                .min_size(Vec2::new(190.0, 28.0));
+
+                if ui.add_enabled(self.balanced.is_some(), gen_btn).clicked() {
+                    do_export = true;
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(flat_button(
+                            lang.pick("Close", "Închide"),
+                            pal.muted,
+                            pal.panel_alt,
+                            pal.border,
+                        ))
+                        .clicked()
+                    {
+                        close_clicked = true;
+                    }
+                });
+            });
+        });
+
+        self.show_report_win = open && !close_clicked;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(p) = copy_saved_path {
+            ctx.copy_text(p);
+            self.set_toast(lang.pick("Copied PDF path", "Calea PDF copiată"));
+        }
+        if do_export {
+            self.export_current_pdf_report();
+        }
     }
 
     fn draw_community_window(&mut self, ctx: &egui::Context, pal: &Palette) {
@@ -2849,9 +3230,11 @@ impl ChimSimApp {
             ui.spacing_mut().item_spacing.y = 3.0;
 
             let mut trigger_ai = false;
+            let mut open_report = false;
+            let mut quick_export_pdf = false;
             ui.horizontal(|ui| {
-                let btn_reserve = 166.0;
-                let max_eq_w = (ui.available_width() - btn_reserve).max(160.0);
+                let btn_reserve = 250.0;
+                let max_eq_w = (ui.available_width() - btn_reserve).max(150.0);
                 let mut job = equation_job(&eq, 20.5, pal, true);
                 job.wrap.max_width = max_eq_w;
                 ui.label(job);
@@ -2866,6 +3249,24 @@ impl ChimSimApp {
                     {
                         ctx.copy_text(eq.format_plain(true));
                         self.set_toast(lang.pick("Copied balanced equation", "Ecuație copiată"));
+                    }
+
+                    let pdf_btn = flat_button(
+                        lang.pick("PDF Report", "Raport PDF"),
+                        pal.ok,
+                        soft_tint(pal.ok, pal.panel, 0.14),
+                        pal.ok,
+                    );
+                    let pdf_resp = ui.add(pdf_btn).on_hover_text(lang.pick(
+                        "Generate a print-ready A4 chemistry PDF report (Shift+click for instant export)",
+                        "Generează un raport PDF chimic A4 gata de tipărit (Shift+click pentru export instant)",
+                    ));
+                    if pdf_resp.clicked() {
+                        if ui.input(|i| i.modifiers.shift) {
+                            quick_export_pdf = true;
+                        } else {
+                            open_report = true;
+                        }
                     }
 
                     if AI_COMPILED {
@@ -2897,6 +3298,14 @@ impl ChimSimApp {
             });
             if trigger_ai {
                 self.trigger_ai_explain(ctx);
+            }
+            if open_report {
+                self.prepare_report_defaults(&eq);
+                self.show_report_win = true;
+            }
+            if quick_export_pdf {
+                self.prepare_report_defaults(&eq);
+                self.export_current_pdf_report();
             }
 
             if self.active_reaction.is_some()
@@ -5793,6 +6202,9 @@ impl eframe::App for ChimSimApp {
         }
         if self.show_rxn_creator_win {
             self.draw_rxn_creator_window(ctx, &pal);
+        }
+        if self.show_report_win {
+            self.draw_report_window(ctx, &pal);
         }
     }
 }

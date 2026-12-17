@@ -180,6 +180,10 @@ impl WidgetBoardState {
         Self::starter()
     }
 
+    pub fn widgets(&self) -> &[CustomWidget] {
+        &self.widgets
+    }
+
     fn from_persisted(board: PersistedBoard) -> Self {
         let max_id = board.widgets.iter().map(|w| w.id).max().unwrap_or(0);
         Self {

@@ -12,6 +12,7 @@ pub mod llm;
 #[path = "llm_wasm.rs"]
 pub mod llm;
 pub mod reactions;
+pub mod report_pdf;
 pub mod rxn_gen;
 mod ro_elements;
 mod ro_reactions;
