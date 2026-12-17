@@ -1146,11 +1146,15 @@ impl ChimSimApp {
             .map(|e| e.reactants.len() + e.products.len())
             .unwrap_or(2);
         let est_pages = report_pdf::estimate_pages(&self.report_opts, n_species, has_exp);
+        let screen = ctx.screen_rect();
         let win_w = if self.report_opts.advanced_mode {
-            640.0
+            620.0_f32
         } else {
-            500.0
-        };
+            500.0_f32
+        }
+        .min((screen.width() - 32.0).max(340.0));
+        let inner_w = (win_w - 20.0).max(320.0);
+        let scroll_h = (screen.height() * 0.36).clamp(170.0, 260.0);
 
         egui::Window::new(lang.pick(
             "Print-Ready Chemistry Report (PDF)",
@@ -1159,13 +1163,17 @@ impl ChimSimApp {
         .id(egui::Id::new("pdf_report_window"))
         .open(&mut open)
         .collapsible(false)
-        .resizable(true)
-        .default_width(win_w)
-        .min_width(470.0)
+        .resizable(false)
+        .constrain_to(screen.shrink(12.0))
+        .min_width(win_w)
+        .max_width(win_w)
+        .max_height((screen.height() - 28.0).max(300.0))
         .show(ctx, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             // Mode selector + live page estimate pill
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                 for (adv, lbl) in [
                     (false, lang.pick("Standard", "Standard")),
                     (true, lang.pick("Advanced (Search & Fine Control)", "Avansat (Căutare și Detalii)")),
@@ -1186,22 +1194,22 @@ impl ChimSimApp {
                     }
                 }
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let max_p = self.report_opts.max_pages.clamp(1, report_pdf::MAX_REPORT_PAGES);
-                    let badge_txt = match lang {
-                        Lang::En => format!("~{est_pages} pp (max {max_p} / {})", report_pdf::MAX_REPORT_PAGES),
-                        Lang::Ro => format!("~{est_pages} pag. (max {max_p} / {})", report_pdf::MAX_REPORT_PAGES),
-                    };
-                    badge(
-                        ui,
-                        &badge_txt,
-                        if est_pages >= max_p { pal.warn } else { pal.ok },
-                        pal.panel_alt,
-                    );
-                });
+                ui.add_space(6.0);
+                let max_p = self.report_opts.max_pages.clamp(1, report_pdf::MAX_REPORT_PAGES);
+                let badge_txt = match lang {
+                    Lang::En => format!("~{est_pages} pp (max {max_p} / {})", report_pdf::MAX_REPORT_PAGES),
+                    Lang::Ro => format!("~{est_pages} pag. (max {max_p} / {})", report_pdf::MAX_REPORT_PAGES),
+                };
+                badge(
+                    ui,
+                    &badge_txt,
+                    if est_pages >= max_p { pal.warn } else { pal.ok },
+                    pal.panel_alt,
+                );
             });
             ui.add_space(5.0);
 
+            let field_w = (inner_w - 115.0).max(160.0);
             egui::Grid::new("pdf_report_fields_grid")
                 .num_columns(2)
                 .spacing([8.0, 4.0])
@@ -1211,7 +1219,6 @@ impl ChimSimApp {
                             .size(11.2)
                             .color(pal.muted),
                     );
-                    let field_w = if self.report_opts.advanced_mode { 490.0 } else { 355.0 };
                     ui.add(
                         egui::TextEdit::singleline(&mut self.report_opts.title)
                             .desired_width(field_w)
@@ -1413,7 +1420,7 @@ impl ChimSimApp {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.report_search)
-                            .desired_width(ui.available_width() - 62.0)
+                            .desired_width((inner_w - 72.0).max(160.0))
                             .hint_text(lang.pick(
                                 "Search options (e.g. sweep, element, B&W, charge, gas, SDS, related, molarity, delta)...",
                                 "Caută opțiuni (ex. element, alb-negru, sarcină, gaz, FDS, reacții, randament)...",
@@ -1443,6 +1450,7 @@ impl ChimSimApp {
 
                 let mut matched_opts = 0usize;
                 let total_opts = 56usize;
+                let list_w = (inner_w - 28.0).max(260.0);
 
                 egui::Frame {
                     fill: pal.panel_alt,
@@ -1454,10 +1462,11 @@ impl ChimSimApp {
                 .show(ui, |ui| {
                     ScrollArea::vertical()
                         .id_salt("pdf_adv_opts_scroll")
-                        .max_height(265.0)
-                        .auto_shrink([false, false])
+                        .max_height(scroll_h)
+                        .auto_shrink([true, false])
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            ui.set_min_width(list_w);
+                            ui.set_max_width(list_w);
                             let opts = &mut self.report_opts;
 
                             // Helper to draw searchable checkbox
@@ -1474,7 +1483,7 @@ impl ChimSimApp {
                                 }
                             };
 
-                            // Helper to draw searchable step selector
+                            // Helper to draw searchable step selector without forcing window width expansion
                             let adv_steps = |ui: &mut egui::Ui,
                                              matched: &mut usize,
                                              val: &mut usize,
@@ -1488,31 +1497,29 @@ impl ChimSimApp {
                                 }
                                 *matched += 1;
                                 ui.add_enabled_ui(enabled, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 3.0;
-                                        ui.label(RichText::new(lang.pick(en, ro)).size(11.3).color(pal.text));
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            for &c in choices.iter().rev() {
-                                                let active = *val == c;
-                                                let lbl = if c == 0 {
-                                                    lang.pick("Off", "Oprit").to_owned()
-                                                } else {
-                                                    c.to_string()
-                                                };
-                                                let b = egui::Button::new(
-                                                    RichText::new(&lbl)
-                                                        .size(10.6)
-                                                        .color(if active { Color32::WHITE } else { pal.muted }),
-                                                )
-                                                .fill(if active { pal.accent } else { pal.panel })
-                                                .stroke(Stroke::new(1.0_f32, if active { pal.accent } else { pal.border }))
-                                                .corner_radius(CornerRadius::same(2))
-                                                .min_size(Vec2::new(28.0, 18.0));
-                                                if ui.add(b).clicked() {
-                                                    *val = c;
-                                                }
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+                                        ui.label(RichText::new(lang.pick(en, ro)).size(11.2).color(pal.text));
+                                        for &c in choices {
+                                            let active = *val == c;
+                                            let lbl = if c == 0 {
+                                                lang.pick("Off", "Oprit").to_owned()
+                                            } else {
+                                                c.to_string()
+                                            };
+                                            let b = egui::Button::new(
+                                                RichText::new(&lbl)
+                                                    .size(10.5)
+                                                    .color(if active { Color32::WHITE } else { pal.muted }),
+                                            )
+                                            .fill(if active { pal.accent } else { pal.panel })
+                                            .stroke(Stroke::new(1.0_f32, if active { pal.accent } else { pal.border }))
+                                            .corner_radius(CornerRadius::same(2))
+                                            .min_size(Vec2::new(26.0, 18.0));
+                                            if ui.add(b).clicked() {
+                                                *val = c;
                                             }
-                                        });
+                                        }
                                     });
                                 });
                             };
@@ -1705,7 +1712,7 @@ impl ChimSimApp {
                         });
                 });
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(match lang {
                             Lang::En => format!("Showing {matched_opts} / {total_opts} precision options"),
@@ -1715,12 +1722,13 @@ impl ChimSimApp {
                         .color(pal.muted),
                     );
                     #[cfg(not(target_arch = "wasm32"))]
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    {
+                        ui.add_space(10.0);
                         ui.checkbox(
                             &mut self.report_open_after,
                             lang.pick("Open PDF after save", "Deschide PDF după salvare"),
                         );
-                    });
+                    }
                 });
             }
 
@@ -1736,7 +1744,7 @@ impl ChimSimApp {
             ui.add(
                 egui::TextEdit::multiline(&mut self.report_opts.extra_notes)
                     .desired_rows(2)
-                    .desired_width(ui.available_width())
+                    .desired_width(inner_w)
                     .hint_text(lang.pick(
                         "Procedure observations, error analysis, teacher remarks...",
                         "Observații experimentale, analiza erorilor, concluzii...",
@@ -1778,38 +1786,42 @@ impl ChimSimApp {
             }
 
             ui.add_space(7.0);
-            ui.horizontal(|ui| {
-                let primary_lbl = if cfg!(target_arch = "wasm32") {
-                    lang.pick("Generate & Download PDF", "Generează și Descarcă PDF")
-                } else {
-                    lang.pick("Generate & Save PDF", "Generează și Salvează PDF")
-                };
-                let gen_btn = egui::Button::new(
-                    RichText::new(primary_lbl).size(12.2).strong().color(Color32::WHITE),
-                )
-                .fill(pal.ok)
-                .stroke(Stroke::new(1.0_f32, pal.ok))
-                .corner_radius(CornerRadius::same(4))
-                .min_size(Vec2::new(190.0, 28.0));
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 30.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let primary_lbl = if cfg!(target_arch = "wasm32") {
+                        lang.pick("Generate & Download PDF", "Generează și Descarcă PDF")
+                    } else {
+                        lang.pick("Generate & Save PDF", "Generează și Salvează PDF")
+                    };
+                    let gen_btn = egui::Button::new(
+                        RichText::new(primary_lbl).size(12.2).strong().color(Color32::WHITE),
+                    )
+                    .fill(pal.ok)
+                    .stroke(Stroke::new(1.0_f32, pal.ok))
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(Vec2::new(190.0, 28.0));
 
-                if ui.add_enabled(self.balanced.is_some(), gen_btn).clicked() {
-                    do_export = true;
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(flat_button(
-                            lang.pick("Close", "Închide"),
-                            pal.muted,
-                            pal.panel_alt,
-                            pal.border,
-                        ))
-                        .clicked()
-                    {
-                        close_clicked = true;
+                    if ui.add_enabled(self.balanced.is_some(), gen_btn).clicked() {
+                        do_export = true;
                     }
-                });
-            });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(flat_button(
+                                lang.pick("Close", "Închide"),
+                                pal.muted,
+                                pal.panel_alt,
+                                pal.border,
+                            ))
+                            .clicked()
+                        {
+                            close_clicked = true;
+                        }
+                    });
+                },
+            );
         });
 
         self.show_report_win = open && !close_clicked;

@@ -2,6 +2,10 @@
 
 All notable changes to **ChimSim** are documented in this file.
 
+## [v0.11.2] - 2026-12-17
+### Fixed
+- **PDF Modal Window Overflow in Advanced Mode (`src/app.rs`)**: fixed the `Print-Ready Chemistry Report (PDF)` window stretching edge-to-edge across the entire screen and clipping left controls when selecting `Everything (Max Detail)` or scrolling options. Fixed by bounding the modal width strictly (`500 px` Standard / `620 px` Advanced clamped to `screen_rect()`), constraining `ScrollArea` / `TextEdit` widths explicitly, using `horizontal_wrapped` for step selectors, and adding `.constrain_to(screen.shrink(12.0))`.
+
 ## [v0.11.1] - 2026-12-17
 ### Fixed
 - **Active PDF Preset Highlight (`src/app.rs`, `src/report_pdf.rs`)**: fixed the `Everything (Max Detail)` button staying permanently highlighted even after choosing `Standard`, `B&W Laser Crisp`, or `Minimal (1 pg)`; active highlighting now dynamically tracks the selected preset profile via `ReportOptions::same_profile`.
