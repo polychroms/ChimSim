@@ -2,6 +2,11 @@
 
 All notable changes to **ChimSim** are documented in this file.
 
+## [v0.11.1] - 2026-12-17
+### Fixed
+- **Active PDF Preset Highlight (`src/app.rs`, `src/report_pdf.rs`)**: fixed the `Everything (Max Detail)` button staying permanently highlighted even after choosing `Standard`, `B&W Laser Crisp`, or `Minimal (1 pg)`; active highlighting now dynamically tracks the selected preset profile via `ReportOptions::same_profile`.
+- **Advanced Options Counter**: corrected the footer total count to `56` (`Showing X / 56 precision options`).
+
 ## [v0.11.0] - 2026-12-17
 ### Added
 - **Higher-Contrast Print Palette & Searchable Advanced PDF Report Mode (`src/report_pdf.rs`, `src/app.rs`)**:

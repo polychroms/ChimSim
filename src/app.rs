@@ -1343,49 +1343,53 @@ impl ChimSimApp {
                     let t = self.report_opts.title.clone();
                     let a = self.report_opts.author.clone();
                     let n = self.report_opts.extra_notes.clone();
-                    if ui
-                        .add(flat_button(lang.pick("Standard", "Standard"), pal.text, pal.panel_alt, pal.border))
-                        .clicked()
-                    {
+
+                    let std_p = ReportOptions::preset_standard();
+                    let max_p_def = ReportOptions::preset_exhaustive(String::new(), String::new(), String::new());
+                    let bw_p = ReportOptions::preset_bw_print(String::new(), String::new(), String::new());
+                    let min_p = ReportOptions::preset_minimal(String::new(), String::new(), String::new());
+
+                    let preset_btn = |ui: &mut egui::Ui, lbl: &str, active: bool| -> bool {
+                        let btn = if active {
+                            flat_button(lbl, pal.accent, pal.accent_soft, pal.accent)
+                        } else {
+                            flat_button(lbl, pal.text, pal.panel_alt, pal.border)
+                        };
+                        ui.add(btn).clicked()
+                    };
+
+                    if preset_btn(
+                        ui,
+                        lang.pick("Standard", "Standard"),
+                        self.report_opts.same_profile(&std_p),
+                    ) {
                         self.report_opts = ReportOptions {
                             title: t.clone(),
                             author: a.clone(),
                             extra_notes: n.clone(),
                             advanced_mode: true,
-                            ..ReportOptions::preset_standard()
+                            ..std_p
                         };
                     }
-                    if ui
-                        .add(flat_button(
-                            lang.pick("Everything (Max Detail)", "Totul (Detaliu Maxim)"),
-                            pal.accent,
-                            pal.accent_soft,
-                            pal.accent,
-                        ))
-                        .clicked()
-                    {
+                    if preset_btn(
+                        ui,
+                        lang.pick("Everything (Max Detail)", "Totul (Detaliu Maxim)"),
+                        self.report_opts.same_profile(&max_p_def),
+                    ) {
                         self.report_opts = ReportOptions::preset_exhaustive(t.clone(), a.clone(), n.clone());
                     }
-                    if ui
-                        .add(flat_button(
-                            lang.pick("B&W Laser Crisp", "Alb-Negru Laser"),
-                            pal.text,
-                            pal.panel_alt,
-                            pal.border,
-                        ))
-                        .clicked()
-                    {
+                    if preset_btn(
+                        ui,
+                        lang.pick("B&W Laser Crisp", "Alb-Negru Laser"),
+                        self.report_opts.same_profile(&bw_p),
+                    ) {
                         self.report_opts = ReportOptions::preset_bw_print(t.clone(), a.clone(), n.clone());
                     }
-                    if ui
-                        .add(flat_button(
-                            lang.pick("Minimal (1 pg)", "Minimal (1 pag.)"),
-                            pal.muted,
-                            pal.panel_alt,
-                            pal.border,
-                        ))
-                        .clicked()
-                    {
+                    if preset_btn(
+                        ui,
+                        lang.pick("Minimal (1 pg)", "Minimal (1 pag.)"),
+                        self.report_opts.same_profile(&min_p),
+                    ) {
                         self.report_opts = ReportOptions::preset_minimal(t, a, n);
                     }
 
@@ -1438,7 +1442,7 @@ impl ChimSimApp {
                 };
 
                 let mut matched_opts = 0usize;
-                let total_opts = 49usize;
+                let total_opts = 56usize;
 
                 egui::Frame {
                     fill: pal.panel_alt,

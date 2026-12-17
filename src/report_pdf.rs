@@ -138,7 +138,7 @@ impl Font {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportOptions {
     // Identity & Custom Notes
     pub title: String,
@@ -410,6 +410,19 @@ impl ReportOptions {
             widget_include_reagents: true,
             widget_include_pinned: true,
         }
+    }
+
+    /// Compare two option sets ignoring document metadata (`title`/`author`/`extra_notes`)
+    /// and UI mode flag so Advanced preset buttons accurately reflect active selection.
+    pub fn same_profile(&self, preset: &Self) -> bool {
+        let norm = |o: &Self| Self {
+            title: String::new(),
+            author: String::new(),
+            extra_notes: String::new(),
+            advanced_mode: false,
+            ..o.clone()
+        };
+        norm(self) == norm(preset)
     }
 }
 
@@ -4770,5 +4783,18 @@ mod tests {
         assert_eq!(sanitize_filename("Reacție HCl + CaCO3"), "Reactie-HCl-CaCO3.pdf");
         assert_eq!(sanitize_filename("   "), "ChimSim-Report.pdf");
         assert_eq!(civil_from_days(0), (1970, 1, 1));
+    }
+
+    #[test]
+    fn preset_profile_matching_tracks_active_selection() {
+        let std_p = ReportOptions::preset_standard();
+        let max_p = ReportOptions::preset_exhaustive("A".into(), "B".into(), "C".into());
+        let bw_p = ReportOptions::preset_bw_print("X".into(), "".into(), "".into());
+        let min_p = ReportOptions::preset_minimal("".into(), "Y".into(), "".into());
+
+        assert!(bw_p.same_profile(&ReportOptions::preset_bw_print(String::new(), String::new(), String::new())));
+        assert!(!bw_p.same_profile(&max_p));
+        assert!(!min_p.same_profile(&std_p));
+        assert!(max_p.same_profile(&ReportOptions::preset_exhaustive(String::new(), String::new(), String::new())));
     }
 }
