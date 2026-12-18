@@ -1330,6 +1330,15 @@ impl ChimSimApp {
                         );
                     });
 
+                    ui.add_space(5.0);
+                    ui.checkbox(
+                        &mut self.report_opts.ink_saving,
+                        lang.pick(
+                            "Ink-saving mode (eco print, hollow headers & no background fills)",
+                            "Mod economie cerneală (tipărire eco, fără fundaluri colorate)",
+                        ),
+                    );
+
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         ui.add_space(4.0);
@@ -1354,6 +1363,7 @@ impl ChimSimApp {
                     let std_p = ReportOptions::preset_standard();
                     let max_p_def = ReportOptions::preset_exhaustive(String::new(), String::new(), String::new());
                     let bw_p = ReportOptions::preset_bw_print(String::new(), String::new(), String::new());
+                    let eco_p = ReportOptions::preset_ink_saver(String::new(), String::new(), String::new());
                     let min_p = ReportOptions::preset_minimal(String::new(), String::new(), String::new());
 
                     let preset_btn = |ui: &mut egui::Ui, lbl: &str, active: bool| -> bool {
@@ -1394,6 +1404,13 @@ impl ChimSimApp {
                     }
                     if preset_btn(
                         ui,
+                        lang.pick("Ink Saver (Eco)", "Economie Cerneală"),
+                        self.report_opts.same_profile(&eco_p),
+                    ) {
+                        self.report_opts = ReportOptions::preset_ink_saver(t.clone(), a.clone(), n.clone());
+                    }
+                    if preset_btn(
+                        ui,
                         lang.pick("Minimal (1 pg)", "Minimal (1 pag.)"),
                         self.report_opts.same_profile(&min_p),
                     ) {
@@ -1422,8 +1439,8 @@ impl ChimSimApp {
                         egui::TextEdit::singleline(&mut self.report_search)
                             .desired_width((inner_w - 72.0).max(160.0))
                             .hint_text(lang.pick(
-                                "Search options (e.g. sweep, element, B&W, charge, gas, SDS, related, molarity, delta)...",
-                                "Caută opțiuni (ex. element, alb-negru, sarcină, gaz, FDS, reacții, randament)...",
+                                "Search options (e.g. ink, sweep, element, B&W, charge, gas, SDS, related)...",
+                                "Caută opțiuni (ex. cerneală, element, alb-negru, sarcină, gaz, FDS)...",
                             )),
                     );
                     if ui
@@ -1449,7 +1466,7 @@ impl ChimSimApp {
                 };
 
                 let mut matched_opts = 0usize;
-                let total_opts = 56usize;
+                let total_opts = 57usize;
                 let list_w = (inner_w - 28.0).max(260.0);
 
                 egui::Frame {
@@ -1537,6 +1554,7 @@ impl ChimSimApp {
                             // Group 1: Contrast, Print Typography & Page Layout
                             if [
                                 ("Ultra-High Contrast B&W Laser Monochrome", "Monocrom Alb-Negru Laser Contrast Maxim", "contrast monochrome bw laser print ink"),
+                                ("Ink-Saving Eco Mode (hollow headers & charts, no background fills)", "Mod Economie Cerneală (antete și grafice contur, fără fundaluri)", "ink saving eco toner draft save contrast print fill"),
                                 ("Full cell grid borders on all tables", "Borduri complete celule pe toate tabelele", "grid borders table lines"),
                                 ("Compact dense margins (more rows per page)", "Margini compacte dense (mai multe rânduri/pagină)", "compact dense margins spacing"),
                                 ("Large Print font scale (+16% readability)", "Font mare (+16% lizibilitate)", "large print font readability accessibility"),
@@ -1545,6 +1563,7 @@ impl ChimSimApp {
                             ].iter().any(|(e, r, k)| matches_q(e, r, k)) {
                                 draw_grp(ui, "1. CONTRAST, PRINT TYPOGRAPHY & PAGE LAYOUT", "1. CONTRAST, TIPOGRAFIE ȘI PAGINARE");
                                 adv_chk(ui, &mut matched_opts, &mut opts.monochrome_bw, true, "Ultra-High Contrast B&W Laser Monochrome", "Monocrom Alb-Negru Laser Contrast Maxim", "contrast monochrome bw laser print ink");
+                                adv_chk(ui, &mut matched_opts, &mut opts.ink_saving, true, "Ink-Saving Eco Mode (hollow headers & charts, no background fills)", "Mod Economie Cerneală (antete și grafice contur, fără fundaluri)", "ink saving eco toner draft save contrast print fill");
                                 adv_chk(ui, &mut matched_opts, &mut opts.table_grid_borders, true, "Full cell grid borders on all tables", "Borduri complete celule pe toate tabelele", "grid borders table lines");
                                 adv_chk(ui, &mut matched_opts, &mut opts.compact_margins, true, "Compact dense margins (more rows per page)", "Margini compacte dense (mai multe rânduri/pagină)", "compact dense margins spacing");
                                 adv_chk(ui, &mut matched_opts, &mut opts.large_print, true, "Large Print font scale (+16% readability)", "Font mare (+16% lizibilitate)", "large print font readability accessibility");

@@ -2,6 +2,13 @@
 
 All notable changes to **ChimSim** are documented in this file.
 
+## [v0.12.0] - 2026-12-18
+### Added
+- **PDF Ink-Saving Mode (`src/report_pdf.rs`, `src/app.rs`)**: added a dedicated eco-print mode across Standard and Advanced PDF export options (`ReportOptions::ink_saving`) and an **Ink Saver (Eco)** preset.
+  - Replaces solid dark table/card headers (`thead`), tinted callout/card panels (`panel`, `eq_bg`, `green_bg`, `amber_bg`), and zebra row shading with crisp paper-white interiors and clean border/rule outlines (`draw_table_header_bg`, `draw_zebra_row_bg`).
+  - Converts the ChimSim vector masthead emblem, stoichiometry bar charts, and elemental stacked bars to hollow white-fill outlined vectors with dark header/label ink (`thead_fg`), uses lighter hairline rules (`0.78x`), and lowers body text density to readable eco-charcoal (`#333333`) to minimize printer ink/toner consumption.
+  - Exposed in Standard Mode (`Ink-saving mode`), Advanced Mode presets (`Ink Saver (Eco)`), and searchable Group 1 option `57 / 57` (EN & RO).
+
 ## [v0.11.2] - 2026-12-17
 ### Fixed
 - **PDF Modal Window Overflow in Advanced Mode (`src/app.rs`)**: fixed the `Print-Ready Chemistry Report (PDF)` window stretching edge-to-edge across the entire screen and clipping left controls when selecting `Everything (Max Detail)` or scrolling options. Fixed by bounding the modal width strictly (`500 px` Standard / `620 px` Advanced clamped to `screen_rect()`), constraining `ScrollArea` / `TextEdit` widths explicitly, using `horizontal_wrapped` for step selectors, and adding `.constrain_to(screen.shrink(12.0))`.

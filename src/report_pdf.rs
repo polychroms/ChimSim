@@ -2,7 +2,7 @@
 //!
 //! Works identically across native Desktop (Linux, Windows, macOS, both `-ai` and `-no-ai`)
 //! and WebAssembly (`wasm32`) with zero extra external PDF dependencies:
-//! - Crisp high-contrast print palette (#000000 primary ink, strong strokes) + optional B&W Laser mode
+//! - Crisp high-contrast print palette (#000000 primary ink, strong strokes) + optional B&W Laser & Ink-Saving modes
 //! - Lowered chemical subscripts, raised ionic charges, and vector reaction arrows (`→` / `⇌`)
 //! - Standard concise mode (1–2 pp) and searchable Advanced Mode with granular analytical controls
 //!   (stoichiometry columns, atom/charge audits, ideal gas breakdowns, parametric sensitivity sweeps,
@@ -43,6 +43,7 @@ struct PdfPalette {
     panel: Rgb,
     eq_bg: Rgb,
     thead: Rgb,
+    thead_fg: Rgb,
     white: Rgb,
     blue: Rgb,
     teal: Rgb,
@@ -57,6 +58,7 @@ struct PdfPalette {
     bar_fin_p: Rgb,
     stroke_scale: f64,
     monochrome_bw: bool,
+    ink_saving: bool,
 }
 
 impl PdfPalette {
@@ -71,6 +73,7 @@ impl PdfPalette {
             panel: (0.955, 0.965, 0.980),        // #F4F6FA subtle tint
             eq_bg: (0.925, 0.949, 0.992),        // #ECF2FE
             thead: (0.065, 0.100, 0.165),        // #101A2A deep header bar
+            thead_fg: (1.0, 1.0, 1.0),
             white: (1.0, 1.0, 1.0),
             blue: (0.000, 0.220, 0.630),         // #0038A1 deep cobalt
             teal: (0.025, 0.365, 0.335),         // #065D55 deep teal
@@ -85,6 +88,7 @@ impl PdfPalette {
             bar_fin_p: (0.050, 0.450, 0.200),    // #0D7333 rich green bar
             stroke_scale: 1.25,
             monochrome_bw: false,
+            ink_saving: false,
         }
     }
 
@@ -99,6 +103,7 @@ impl PdfPalette {
             panel: (0.945, 0.945, 0.945),
             eq_bg: (0.96, 0.96, 0.96),
             thead: (0.0, 0.0, 0.0),
+            thead_fg: (1.0, 1.0, 1.0),
             white: (1.0, 1.0, 1.0),
             blue: (0.0, 0.0, 0.0),
             teal: (0.08, 0.08, 0.08),
@@ -113,7 +118,33 @@ impl PdfPalette {
             bar_fin_p: (0.74, 0.74, 0.74),
             stroke_scale: 1.55,
             monochrome_bw: true,
+            ink_saving: false,
         }
+    }
+
+    fn for_options(opts: &ReportOptions) -> Self {
+        let mut pal = if opts.monochrome_bw {
+            Self::monochrome_laser()
+        } else {
+            Self::high_contrast()
+        };
+        if opts.ink_saving {
+            // Eco-print: paper-white fills, outlined headers/bars, lighter rules & charcoal draft ink
+            pal.ink_saving = true;
+            pal.ink = (0.200, 0.200, 0.200);
+            pal.muted = (0.340, 0.340, 0.340);
+            pal.light_txt = (0.440, 0.440, 0.440);
+            pal.border = (0.420, 0.420, 0.420);
+            pal.rule = (0.640, 0.640, 0.640);
+            pal.panel = (1.0, 1.0, 1.0);
+            pal.eq_bg = (1.0, 1.0, 1.0);
+            pal.thead = (1.0, 1.0, 1.0);
+            pal.thead_fg = pal.ink;
+            pal.green_bg = (1.0, 1.0, 1.0);
+            pal.amber_bg = (1.0, 1.0, 1.0);
+            pal.stroke_scale = 0.78;
+        }
+        pal
     }
 }
 
@@ -148,6 +179,7 @@ pub struct ReportOptions {
     // Mode, Contrast, Density & Page Cap
     pub advanced_mode: bool,
     pub monochrome_bw: bool,
+    pub ink_saving: bool,
     pub table_grid_borders: bool,
     pub compact_margins: bool,
     pub large_print: bool,
@@ -239,6 +271,7 @@ impl ReportOptions {
 
             advanced_mode: false,
             monochrome_bw: false,
+            ink_saving: false,
             table_grid_borders: false,
             compact_margins: false,
             large_print: false,
@@ -337,6 +370,18 @@ impl ReportOptions {
         }
     }
 
+    pub fn preset_ink_saver(title: String, author: String, extra_notes: String) -> Self {
+        Self {
+            title,
+            author,
+            extra_notes,
+            advanced_mode: true,
+            ink_saving: true,
+            compact_margins: true,
+            ..Self::preset_standard()
+        }
+    }
+
     pub fn preset_exhaustive(title: String, author: String, extra_notes: String) -> Self {
         Self {
             title,
@@ -344,6 +389,7 @@ impl ReportOptions {
             extra_notes,
             advanced_mode: true,
             monochrome_bw: false,
+            ink_saving: false,
             table_grid_borders: true,
             compact_margins: true,
             large_print: false,
@@ -977,11 +1023,7 @@ impl PdfCanvas {
         } else {
             PAGE_H - 38.0
         };
-        let pal = if opts.monochrome_bw {
-            PdfPalette::monochrome_laser()
-        } else {
-            PdfPalette::high_contrast()
-        };
+        let pal = PdfPalette::for_options(opts);
         Self {
             pages: Vec::new(),
             cur: String::with_capacity(8192),
@@ -1231,13 +1273,19 @@ impl PdfCanvas {
         let cx = x + size * 0.5;
         let cy = y + size * 0.5;
         let r = size * 0.48;
-        self.fill_stroke_rect(x, y, size, size, self.pal.thead, 1.0, self.pal.blue);
+        if self.pal.ink_saving {
+            self.fill_stroke_rect(x, y, size, size, self.pal.white, 0.9, self.pal.blue);
+        } else {
+            self.fill_stroke_rect(x, y, size, size, self.pal.thead, 1.0, self.pal.blue);
+        }
         let mut pts = Vec::with_capacity(6);
         for k in 0..6 {
             let ang = (k as f64) * std::f64::consts::FRAC_PI_3;
             pts.push((cx + r * 0.80 * ang.cos(), cy + r * 0.80 * ang.sin()));
         }
-        let hex_col = if self.pal.monochrome_bw {
+        let hex_col = if self.pal.ink_saving {
+            self.pal.blue
+        } else if self.pal.monochrome_bw {
             (1.0, 1.0, 1.0)
         } else {
             (0.280, 0.680, 1.0)
@@ -1258,29 +1306,38 @@ impl PdfCanvas {
         let y_neck = cy + size * 0.05;
         let y_bot = cy - size * 0.24;
         let y_liq = cy - size * 0.06;
-        let liq_col = if self.pal.monochrome_bw {
-            (0.70, 0.70, 0.70)
+        if self.pal.ink_saving {
+            // Outline-only liquid meniscus line to avoid solid polygon ink
+            self.line(cx - base_w * 0.34, y_liq, cx + base_w * 0.34, y_liq, 1.0, self.pal.teal);
         } else {
-            (0.250, 0.780, 0.860)
-        };
+            let liq_col = if self.pal.monochrome_bw {
+                (0.70, 0.70, 0.70)
+            } else {
+                (0.250, 0.780, 0.860)
+            };
+            let _ = writeln!(
+                self.cur,
+                "{:.3} {:.3} {:.3} rg {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l {:.2} {:.2} l h f",
+                liq_col.0,
+                liq_col.1,
+                liq_col.2,
+                cx - base_w * 0.34,
+                y_liq,
+                cx + base_w * 0.34,
+                y_liq,
+                cx + base_w * 0.46,
+                y_bot + 1.0,
+                cx - base_w * 0.46,
+                y_bot + 1.0
+            );
+        }
+        let flask_col = if self.pal.ink_saving { self.pal.ink } else { (1.0, 1.0, 1.0) };
         let _ = writeln!(
             self.cur,
-            "{:.3} {:.3} {:.3} rg {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l {:.2} {:.2} l h f",
-            liq_col.0,
-            liq_col.1,
-            liq_col.2,
-            cx - base_w * 0.34,
-            y_liq,
-            cx + base_w * 0.34,
-            y_liq,
-            cx + base_w * 0.46,
-            y_bot + 1.0,
-            cx - base_w * 0.46,
-            y_bot + 1.0
-        );
-        let _ = writeln!(
-            self.cur,
-            "q 1.2 w 1 J 1 j 1.0 1.0 1.0 RG {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l {:.2} {:.2} l {:.2} {:.2} l {:.2} {:.2} l S Q",
+            "q 1.2 w 1 J 1 j {:.3} {:.3} {:.3} RG {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l {:.2} {:.2} l {:.2} {:.2} l {:.2} {:.2} l S Q",
+            flask_col.0,
+            flask_col.1,
+            flask_col.2,
             cx - neck_w * 0.5,
             y_top,
             cx - neck_w * 0.5,
@@ -1296,6 +1353,21 @@ impl PdfCanvas {
         );
     }
 
+    fn draw_table_header_bg(&mut self, bot: f64, hdr_h: f64) {
+        if self.pal.ink_saving {
+            self.hline(self.margin_x, self.margin_x + self.content_w, bot + hdr_h, 0.85, self.pal.border);
+            self.hline(self.margin_x, self.margin_x + self.content_w, bot, 0.95, self.pal.border);
+        } else {
+            self.fill_rect(self.margin_x, bot, self.content_w, hdr_h, self.pal.thead);
+        }
+    }
+
+    fn draw_zebra_row_bg(&mut self, bot: f64, row_h: f64) {
+        if !self.pal.ink_saving {
+            self.fill_rect(self.margin_x, bot, self.content_w, row_h, self.pal.panel);
+        }
+    }
+
     fn section_heading(&mut self, number: &mut u32, title: &str) -> bool {
         if !self.ensure_space(34.0) {
             return false;
@@ -1303,7 +1375,8 @@ impl PdfCanvas {
         *number += 1;
         self.y -= 5.0;
         let label = format!("{number}. {}", title.to_uppercase());
-        self.fill_rect(self.margin_x, self.y - 2.0, 4.0, 12.0, self.pal.blue);
+        let bar_w = if self.pal.ink_saving { 1.6 } else { 4.0 };
+        self.fill_rect(self.margin_x, self.y - 2.0, bar_w, 12.0, self.pal.blue);
         self.text(
             self.margin_x + 9.0,
             self.y,
@@ -2048,7 +2121,8 @@ fn draw_equation_box(pdf: &mut PdfCanvas, input: &ReportInput<'_>) {
         0.9,
         pdf.pal.border,
     );
-    pdf.fill_rect(pdf.margin_x, box_bottom, 4.2, box_h, pdf.pal.blue);
+    let accent_w = if pdf.pal.ink_saving { 1.6 } else { 4.2 };
+    pdf.fill_rect(pdf.margin_x, box_bottom, accent_w, box_h, pdf.pal.blue);
 
     let mut cy = pdf.y - 20.0;
     let x0 = pdf.margin_x + 14.0;
@@ -2153,12 +2227,12 @@ fn draw_stoich_ratio_matrix(pdf: &mut PdfCanvas, eq: &BalancedEquation, grid: bo
     pdf.y -= 13.0;
 
     let bot_hdr = pdf.y - row_h;
-    pdf.fill_rect(pdf.margin_x, bot_hdr, pdf.content_w, row_h, pdf.pal.thead);
-    pdf.text(pdf.margin_x + 5.0, bot_hdr + 4.8, lang.pick("Base \\ Target", "Baza \\ Tinta"), Font::Bold, 7.5, pdf.pal.white);
+    pdf.draw_table_header_bg(bot_hdr, row_h);
+    pdf.text(pdf.margin_x + 5.0, bot_hdr + 4.8, lang.pick("Base \\ Target", "Baza \\ Tinta"), Font::Bold, 7.5, pdf.pal.thead_fg);
     for (j, (t, _)) in all_terms.iter().take(n).enumerate() {
         let cx = pdf.margin_x + col_first + j as f64 * col_other + col_other * 0.5;
         let lbl = truncate_to_width(&format!("{} ({})", t.formula, t.coeff), Font::Bold, 7.5, col_other - 6.0);
-        pdf.text_center(cx, bot_hdr + 4.8, &lbl, Font::Bold, 7.5, pdf.pal.white);
+        pdf.text_center(cx, bot_hdr + 4.8, &lbl, Font::Bold, 7.5, pdf.pal.thead_fg);
     }
     pdf.y = bot_hdr;
 
@@ -2168,7 +2242,7 @@ fn draw_stoich_ratio_matrix(pdf: &mut PdfCanvas, eq: &BalancedEquation, grid: bo
         }
         let bot = pdf.y - row_h;
         if i % 2 == 1 {
-            pdf.fill_rect(pdf.margin_x, bot, pdf.content_w, row_h, pdf.pal.panel);
+            pdf.draw_zebra_row_bg(bot, row_h);
         }
         pdf.hline(pdf.margin_x, pdf.margin_x + pdf.content_w, bot, 0.45, pdf.pal.rule);
         if grid {
@@ -2394,7 +2468,8 @@ fn draw_kpi_grid(
         let top = pdf.y - r as f64 * (card_h + gap);
         let bot = top - card_h;
         pdf.fill_stroke_rect(x, bot, card_w, card_h, pdf.pal.panel, 0.75, pdf.pal.border);
-        pdf.fill_rect(x, top - 2.8, card_w, 2.8, card.accent);
+        let stripe_h = if pdf.pal.ink_saving { 1.2 } else { 2.8 };
+        pdf.fill_rect(x, top - stripe_h, card_w, stripe_h, card.accent);
 
         let lx = x + 7.0;
         let ly = top - 12.2;
@@ -2541,14 +2616,14 @@ fn draw_stoich_table(pdf: &mut PdfCanvas, res: &ExperimentResult, lang: Lang, op
 
     let draw_header = |pdf: &mut PdfCanvas| {
         let bot = pdf.y - header_h;
-        pdf.fill_rect(pdf.margin_x, bot, pdf.content_w, header_h, pdf.pal.thead);
+        pdf.draw_table_header_bg(bot, header_h);
         let mut x = pdf.margin_x;
         for (i, (&w, &right)) in widths.iter().zip(aligns_right.iter()).enumerate() {
             let ty = bot + 5.6;
             if right {
-                pdf.text_right(x + w - 4.0, ty, headers[i], Font::Bold, 7.6, pdf.pal.white);
+                pdf.text_right(x + w - 4.0, ty, headers[i], Font::Bold, 7.6, pdf.pal.thead_fg);
             } else {
-                pdf.text(x + 4.0, ty, headers[i], Font::Bold, 7.6, pdf.pal.white);
+                pdf.text(x + 4.0, ty, headers[i], Font::Bold, 7.6, pdf.pal.thead_fg);
             }
             x += w;
         }
@@ -2569,7 +2644,7 @@ fn draw_stoich_table(pdf: &mut PdfCanvas, res: &ExperimentResult, lang: Lang, op
         }
         let bot = pdf.y - row_h;
         if idx % 2 == 1 {
-            pdf.fill_rect(pdf.margin_x, bot, pdf.content_w, row_h, pdf.pal.panel);
+            pdf.draw_zebra_row_bg(bot, row_h);
         }
         pdf.hline(pdf.margin_x, pdf.margin_x + pdf.content_w, bot, 0.45, pdf.pal.rule);
         if opts.table_grid_borders {
@@ -2993,7 +3068,11 @@ fn draw_stoich_bar_chart(
     ];
     let mut lx = x + 8.0;
     for (col, lbl) in items {
-        pdf.fill_rect(lx, ly + 0.5, 6.5, 6.5, col);
+        if pdf.pal.ink_saving {
+            pdf.fill_stroke_rect(lx, ly + 0.5, 6.5, 6.5, pdf.pal.white, 1.0, col);
+        } else {
+            pdf.fill_rect(lx, ly + 0.5, 6.5, 6.5, col);
+        }
         pdf.text(lx + 9.0, ly + 0.6, lbl, Font::Bold, 7.0, pdf.pal.muted);
         lx += 17.0 + measure_text(lbl, Font::Bold, 7.0);
     }
@@ -3045,23 +3124,28 @@ fn draw_stoich_bar_chart(
     let slot_w = plot_w / n as f64;
     let bar_w = (slot_w * 0.30).clamp(4.0, 15.0);
 
+    let draw_bar = |pdf: &mut PdfCanvas, bx: f64, bh: f64, col: Rgb| {
+        if bh <= 0.3 {
+            return;
+        }
+        if pdf.pal.ink_saving {
+            pdf.fill_stroke_rect(bx, plot_y0, bar_w, bh, pdf.pal.white, 1.15, col);
+        } else {
+            pdf.fill_stroke_rect(bx, plot_y0, bar_w, bh, col, 0.35, pdf.pal.ink);
+        }
+    };
+
     for (i, row) in res.rows.iter().take(n).enumerate() {
         let cx = plot_x0 + (i as f64 + 0.5) * slot_w;
         let (init_v, fin_v) = if in_grams { (row.initial_g, row.final_g) } else { (row.initial_mol, row.final_mol) };
         if !row.is_product {
             let h1 = (init_v / nice_max).clamp(0.0, 1.0) * plot_h;
             let h2 = (fin_v / nice_max).clamp(0.0, 1.0) * plot_h;
-            if h1 > 0.3 {
-                pdf.fill_stroke_rect(cx - bar_w - 0.8, plot_y0, bar_w, h1, pdf.pal.bar_init, 0.35, pdf.pal.ink);
-            }
-            if h2 > 0.3 {
-                pdf.fill_stroke_rect(cx + 0.8, plot_y0, bar_w, h2, pdf.pal.bar_fin_r, 0.35, pdf.pal.ink);
-            }
+            draw_bar(pdf, cx - bar_w - 0.8, h1, pdf.pal.bar_init);
+            draw_bar(pdf, cx + 0.8, h2, pdf.pal.bar_fin_r);
         } else {
             let h2 = (fin_v / nice_max).clamp(0.0, 1.0) * plot_h;
-            if h2 > 0.3 {
-                pdf.fill_stroke_rect(cx - bar_w * 0.5, plot_y0, bar_w, h2, pdf.pal.bar_fin_p, 0.35, pdf.pal.ink);
-            }
+            draw_bar(pdf, cx - bar_w * 0.5, h2, pdf.pal.bar_fin_p);
         }
         let short_f = truncate_to_width(&row.formula, Font::Bold, 6.8, slot_w - 2.0);
         pdf.text_center(cx, plot_y0 - 11.0, &short_f, Font::Bold, 6.8, pdf.pal.ink);
@@ -3231,10 +3315,14 @@ fn draw_element_composition_chart(pdf: &mut PdfCanvas, res: &ExperimentResult, l
                 let sw = (frac.percent / 100.0) * bar_total_w;
                 if sw > 0.8 {
                     let col = bar_palette[ei % bar_palette.len()];
-                    pdf.fill_stroke_rect(sx, cy, sw, 11.5, col, 0.4, pdf.pal.ink);
+                    if pdf.pal.ink_saving {
+                        pdf.fill_stroke_rect(sx, cy, sw, 11.5, pdf.pal.white, 0.9, col);
+                    } else {
+                        pdf.fill_stroke_rect(sx, cy, sw, 11.5, col, 0.4, pdf.pal.ink);
+                    }
                     if sw > 28.0 {
                         let lbl = format!("{} {:.0}%", frac.symbol, frac.percent);
-                        pdf.text_center(sx + sw * 0.5, cy + 3.0, &lbl, Font::Bold, 6.4, pdf.pal.white);
+                        pdf.text_center(sx + sw * 0.5, cy + 3.0, &lbl, Font::Bold, 6.4, pdf.pal.thead_fg);
                     }
                 }
                 sx += sw;
@@ -3693,7 +3781,11 @@ fn draw_element_dossiers(pdf: &mut PdfCanvas, eq: &BalancedEquation, lang: Lang)
 
         let bot = pdf.y - box_h;
         pdf.fill_stroke_rect(pdf.margin_x, bot, pdf.content_w, box_h, pdf.pal.panel, 0.8, pdf.pal.border);
-        pdf.fill_rect(pdf.margin_x, pdf.y - 19.0, pdf.content_w, 19.0, pdf.pal.thead);
+        if pdf.pal.ink_saving {
+            pdf.hline(pdf.margin_x, pdf.margin_x + pdf.content_w, pdf.y - 19.0, 0.8, pdf.pal.border);
+        } else {
+            pdf.fill_rect(pdf.margin_x, pdf.y - 19.0, pdf.content_w, 19.0, pdf.pal.thead);
+        }
         let head_l = format!(
             "Z = {}  |  {} — {}  ({})",
             el.number,
@@ -3701,14 +3793,14 @@ fn draw_element_dossiers(pdf: &mut PdfCanvas, eq: &BalancedEquation, lang: Lang)
             lang.element_name(el),
             lang.element_cat(el.category)
         );
-        pdf.text(pdf.margin_x + 8.0, pdf.y - 13.0, &head_l, Font::Bold, 8.6, pdf.pal.white);
+        pdf.text(pdf.margin_x + 8.0, pdf.y - 13.0, &head_l, Font::Bold, 8.6, pdf.pal.thead_fg);
         pdf.text_right(
             pdf.margin_x + pdf.content_w - 8.0,
             pdf.y - 13.0,
             &format!("{:.4} u  |  Block {}", el.atomic_mass, el.block),
             Font::MonoBold,
             8.0,
-            pdf.pal.white,
+            pdf.pal.thead_fg,
         );
 
         let r1 = format!(
@@ -3768,13 +3860,13 @@ fn draw_hazards_table(pdf: &mut PdfCanvas, eq: &BalancedEquation, grid: bool, la
     let hdr_h = 17.0;
     let draw_hdr = |pdf: &mut PdfCanvas| {
         let bot = pdf.y - hdr_h;
-        pdf.fill_rect(pdf.margin_x, bot, pdf.content_w, hdr_h, pdf.pal.thead);
+        pdf.draw_table_header_bg(bot, hdr_h);
         let mut x = pdf.margin_x;
         for (i, &w) in cols.iter().enumerate() {
             if i == 2 {
-                pdf.text_right(x + w - 4.0, bot + 5.2, headers[i], Font::Bold, 7.5, pdf.pal.white);
+                pdf.text_right(x + w - 4.0, bot + 5.2, headers[i], Font::Bold, 7.5, pdf.pal.thead_fg);
             } else {
-                pdf.text(x + 4.0, bot + 5.2, headers[i], Font::Bold, 7.5, pdf.pal.white);
+                pdf.text(x + 4.0, bot + 5.2, headers[i], Font::Bold, 7.5, pdf.pal.thead_fg);
             }
             x += w;
         }
@@ -3822,7 +3914,7 @@ fn draw_hazards_table(pdf: &mut PdfCanvas, eq: &BalancedEquation, grid: bool, la
         }
         let bot = pdf.y - row_h;
         if idx % 2 == 1 {
-            pdf.fill_rect(pdf.margin_x, bot, pdf.content_w, row_h, pdf.pal.panel);
+            pdf.draw_zebra_row_bg(bot, row_h);
         }
         pdf.hline(pdf.margin_x, pdf.margin_x + pdf.content_w, bot, 0.45, pdf.pal.rule);
         if grid {
@@ -3896,7 +3988,8 @@ fn draw_substance_dossiers(pdf: &mut PdfCanvas, eq: &BalancedEquation, lang: Lan
 
         let bot = pdf.y - card_h;
         pdf.fill_stroke_rect(pdf.margin_x, bot, pdf.content_w, card_h, pdf.pal.panel, 0.8, pdf.pal.border);
-        pdf.fill_rect(pdf.margin_x, bot, 3.8, card_h, pdf.pal.teal);
+        let stripe_w = if pdf.pal.ink_saving { 1.5 } else { 3.8 };
+        pdf.fill_rect(pdf.margin_x, bot, stripe_w, card_h, pdf.pal.teal);
 
         let head = format!(
             "{} ({})  —  {}  [{}]",
@@ -4074,14 +4167,14 @@ fn draw_related_reactions(
     let row_h = 15.0;
     let draw_hdr = |pdf: &mut PdfCanvas| {
         let bot = pdf.y - hdr_h;
-        pdf.fill_rect(pdf.margin_x, bot, pdf.content_w, hdr_h, pdf.pal.thead);
+        pdf.draw_table_header_bg(bot, hdr_h);
         let mut x = pdf.margin_x;
         for (i, (&w, &right)) in cols.iter().zip(right_align.iter()).enumerate() {
             let h_fit = truncate_to_width(hdrs[i], Font::Bold, 7.4, w - 6.0);
             if right {
-                pdf.text_right(x + w - 4.0, bot + 5.2, &h_fit, Font::Bold, 7.4, pdf.pal.white);
+                pdf.text_right(x + w - 4.0, bot + 5.2, &h_fit, Font::Bold, 7.4, pdf.pal.thead_fg);
             } else {
-                pdf.text(x + 4.0, bot + 5.2, &h_fit, Font::Bold, 7.4, pdf.pal.white);
+                pdf.text(x + 4.0, bot + 5.2, &h_fit, Font::Bold, 7.4, pdf.pal.thead_fg);
             }
             x += w;
         }
@@ -4113,7 +4206,7 @@ fn draw_related_reactions(
         ];
         let bot = pdf.y - row_h;
         if i % 2 == 1 {
-            pdf.fill_rect(pdf.margin_x, bot, pdf.content_w, row_h, pdf.pal.panel);
+            pdf.draw_zebra_row_bg(bot, row_h);
         }
         pdf.hline(pdf.margin_x, pdf.margin_x + pdf.content_w, bot, 0.45, pdf.pal.rule);
         if grid {
@@ -4157,14 +4250,14 @@ fn draw_generic_table(
 
     let draw_hdr = |pdf: &mut PdfCanvas| {
         let bot = pdf.y - hdr_h;
-        pdf.fill_rect(pdf.margin_x, bot, pdf.content_w, hdr_h, pdf.pal.thead);
+        pdf.draw_table_header_bg(bot, hdr_h);
         let mut x = pdf.margin_x;
         for (i, (&w, &right)) in cols.iter().zip(right_align.iter()).enumerate() {
             let h_fit = truncate_to_width(headers[i], Font::Bold, 7.4, w - 6.0);
             if right {
-                pdf.text_right(x + w - 4.0, bot + 5.2, &h_fit, Font::Bold, 7.4, pdf.pal.white);
+                pdf.text_right(x + w - 4.0, bot + 5.2, &h_fit, Font::Bold, 7.4, pdf.pal.thead_fg);
             } else {
-                pdf.text(x + 4.0, bot + 5.2, &h_fit, Font::Bold, 7.4, pdf.pal.white);
+                pdf.text(x + 4.0, bot + 5.2, &h_fit, Font::Bold, 7.4, pdf.pal.thead_fg);
             }
             x += w;
         }
@@ -4185,7 +4278,7 @@ fn draw_generic_table(
         }
         let bot = pdf.y - row_h;
         if r_idx % 2 == 1 {
-            pdf.fill_rect(pdf.margin_x, bot, pdf.content_w, row_h, pdf.pal.panel);
+            pdf.draw_zebra_row_bg(bot, row_h);
         }
         pdf.hline(pdf.margin_x, pdf.margin_x + pdf.content_w, bot, 0.45, pdf.pal.rule);
         if grid {
@@ -4299,7 +4392,7 @@ fn draw_widgets_summary(
                     }
                     let bot = pdf.y - 14.5;
                     if i % 2 == 1 {
-                        pdf.fill_rect(pdf.margin_x, bot, pdf.content_w, 14.5, pdf.pal.panel);
+                        pdf.draw_zebra_row_bg(bot, 14.5);
                     }
                     pdf.hline(pdf.margin_x, pdf.margin_x + pdf.content_w, bot, 0.45, pdf.pal.rule);
                     pdf.text(pdf.margin_x + 6.0, bot + 4.0, &row.key, Font::Regular, 8.2, pdf.pal.muted);
@@ -4790,11 +4883,79 @@ mod tests {
         let std_p = ReportOptions::preset_standard();
         let max_p = ReportOptions::preset_exhaustive("A".into(), "B".into(), "C".into());
         let bw_p = ReportOptions::preset_bw_print("X".into(), "".into(), "".into());
+        let eco_p = ReportOptions::preset_ink_saver("E".into(), "".into(), "".into());
         let min_p = ReportOptions::preset_minimal("".into(), "Y".into(), "".into());
 
         assert!(bw_p.same_profile(&ReportOptions::preset_bw_print(String::new(), String::new(), String::new())));
+        assert!(eco_p.same_profile(&ReportOptions::preset_ink_saver(String::new(), String::new(), String::new())));
+        assert!(!eco_p.same_profile(&std_p));
+        assert!(!eco_p.same_profile(&bw_p));
         assert!(!bw_p.same_profile(&max_p));
         assert!(!min_p.same_profile(&std_p));
         assert!(max_p.same_profile(&ReportOptions::preset_exhaustive(String::new(), String::new(), String::new())));
+    }
+
+    #[test]
+    fn ink_saving_mode_strips_solid_fills_and_uses_eco_ink() {
+        let (eq, inputs, res) = sample_experiment();
+        let normal_opts = ReportOptions::default();
+        let mut eco_opts = ReportOptions::preset_ink_saver(
+            "Ink Saver Report".to_owned(),
+            "Eco Lab".to_owned(),
+            String::new(),
+        );
+        eco_opts.diag_element_composition_bars = true;
+        eco_opts.include_element_dossiers = true;
+        eco_opts.eq_show_ionic_charges = true;
+
+        let eco_pdf = build_pdf(&ReportInput {
+            balanced: &eq,
+            inputs: &inputs,
+            experiment: Some(&res),
+            reaction_name: Some("Calcium carbonate + Hydrochloric acid"),
+            reaction_category: Some(ReactionCategory::GasEvolution),
+            reaction_conditions: Some("25 °C, 1 atm"),
+            reaction_observations: Some("Effervescence."),
+            temp_c: 25.0,
+            pressure_atm: 1.0,
+            yield_pct: 100.0,
+            ai_explanation: None,
+            widgets: &[],
+            lang: Lang::En,
+            opts: &eco_opts,
+        });
+        assert_valid_pdf_structure(&eco_pdf);
+        if let Ok(dir) = std::env::var("CHIMSIM_DUMP_PDF_DIR") {
+            let p = std::path::Path::new(&dir).join("ink_saving_en.pdf");
+            std::fs::write(p, &eco_pdf).expect("write eco pdf");
+        }
+        let text = String::from_utf8_lossy(&eco_pdf);
+        // Must NOT paint dark header banners (#101A2A) or tinted backgrounds (#F4F6FA / #ECF2FE / #E8F9EE)
+        assert!(!text.contains("0.065 0.100 0.165 rg"), "unexpected dark thead fill in ink-saving PDF");
+        assert!(!text.contains("0.955 0.965 0.980 rg"), "unexpected panel gray fill in ink-saving PDF");
+        assert!(!text.contains("0.925 0.949 0.992 rg"), "unexpected eq_bg tint in ink-saving PDF");
+        assert!(!text.contains("0.910 0.978 0.932 rg"), "unexpected green_bg tint in ink-saving PDF");
+        // Must NOT paint heavy pure black body ink when eco mode is active (vs default high-contrast)
+        assert!(!text.contains("0.000 0.000 0.000 rg"), "unexpected pure black body ink in ink-saving PDF");
+        assert!(text.contains("0.200 0.200 0.200 rg"), "missing eco charcoal ink in ink-saving PDF");
+
+        // Verify default mode still keeps high-contrast fills intact
+        let normal_pdf = build_pdf(&ReportInput {
+            balanced: &eq,
+            inputs: &inputs,
+            experiment: Some(&res),
+            reaction_name: Some("Normal"),
+            reaction_category: None,
+            reaction_conditions: None,
+            reaction_observations: None,
+            temp_c: 25.0,
+            pressure_atm: 1.0,
+            yield_pct: 100.0,
+            ai_explanation: None,
+            widgets: &[],
+            lang: Lang::En,
+            opts: &normal_opts,
+        });
+        assert!(String::from_utf8_lossy(&normal_pdf).contains("0.065 0.100 0.165 rg"));
     }
 }
